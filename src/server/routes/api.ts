@@ -11,11 +11,11 @@ import type {
 import {
   MATERIALS,
   MAX_CUTS,
-  carveCuts,
   challengeProblem,
   dayNumber,
   sanitizeCuts,
   sanitizeTwist,
+  safeCarve,
   type Material,
 } from '../../shared/geometry';
 import {
@@ -90,6 +90,7 @@ api.post('/submit', async (c) => {
       return c.json(fail("You made this one! Share it and see who can match you."), 400);
     }
     const { submission, already } = await submit(scope, username, cuts);
+    if (!submission) return c.json(fail('That carving could not be read. Try different cuts'), 400);
     const [rank, count, stats] = await Promise.all([
       getRank(scope, username),
       participants(scope),
@@ -140,7 +141,7 @@ api.post('/challenge', async (c) => {
   if (!cuts || !twist || !material) return c.json(fail('Invalid challenge'), 400);
   const problem = challengeProblem(cuts);
   if (problem) return c.json(fail(problem), 400);
-  if (!carveCuts(cuts).length) return c.json(fail('Invalid challenge'), 400);
+  if (!safeCarve(cuts)?.length) return c.json(fail('Invalid challenge'), 400);
   try {
     const res = await createChallenge(username, cuts, material, twist);
     if (!res.ok) return c.json(fail(res.message), 429);

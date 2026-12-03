@@ -2,8 +2,8 @@
 // World space: y points up, the block is centred on the origin.
 import {
   BLOCK_AREA,
-  applyCut,
   blockShape,
+  safeApplyCut,
   meaningfulPieces,
   polygonArea,
   shapeArea,
@@ -275,7 +275,9 @@ export const challengeProblem = (cuts: readonly Cut[]): string | null => {
   let real = 0;
   for (const c of cuts) {
     const before = shapeArea(s);
-    s = applyCut(s, c);
+    const next = safeApplyCut(s, c);
+    if (!next) return 'That carving could not be read. Try different cuts';
+    s = next;
     if (before - shapeArea(s) > BLOCK_AREA * 0.01) real++;
   }
   if (real < CHALLENGE_MIN_CUTS) return `Make at least ${CHALLENGE_MIN_CUTS} real cuts`;

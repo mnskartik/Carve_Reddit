@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "build": "vite build",
-    "deploy": "npm run test:types && devvit upload",
+    "deploy": "npm run test:types && npm run test:unit && npm run build && devvit upload",
     "dev": "devvit playtest",
     "launch": "npm run deploy && devvit publish",
     "login": "devvit login",

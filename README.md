@@ -40,3 +40,11 @@ Installing the app also creates today's post.
 - `src/client/game.ts`: game controller (input, staging, animation, results, gallery)
 - `src/client/render/`: WebGL shader + renderer, Canvas2D fallback, wall/thumbnail drawing
 - `src/client/splash.ts`: the inline feed card
+
+## Production notes
+- **Daily schedule**: the `daily-carve` cron (00:01 UTC) awards yesterday's flair and then posts today's block. Creating the post is idempotent (an atomic per-day claim), so the cron, the install trigger and the mod menu can't double-post.
+- **Server-authoritative scoring**: the client only sends cuts. The server validates them (counts, point limits, finite coordinates within range), re-carves with the same shared code and scores. Geometry that the polygon library can't process is rejected with a 400 and never crashes the server. Each player gets one submission per puzzle (`hSetNX`), so retries are safe.
+- **Abuse limits**: 3 challenge posts per user per day (the quota is refunded if posting fails); freehand strokes are limited to 64 points and 8 kept pieces.
+- **Resilience**: `/api/init` and `/api/board` retry transient failures with backoff, and requests time out after 12 s. A challenge post never falls back to the wrong puzzle when offline. Guests get a local score and a login prompt.
+- **Performance**: the stage renders only on change. Staged-cut geometry is recomputed at most once per frame. The shape mask is re-uploaded only when the shape changes. The shader skips pixels outside the shape's bounds. Pixel and mask budgets are capped. Gallery thumbnails are drawn in small time slices.
+- **Before publishing**: `npm run deploy` runs type checks, the unit and fuzz tests, and a build before uploading. Then run `npm run launch` to submit for review. The app needs to be a moderator with flair permissions in the subreddit for user flair.

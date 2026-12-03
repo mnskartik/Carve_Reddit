@@ -1,15 +1,14 @@
 import './styles.css';
 import { navigateTo, showLoginPrompt } from '@devvit/web/client';
-import { initialDay, postChallenge } from './postDay';
+import { initialDay, isChallengePost as isChallengePostData, postChallenge } from './postDay';
 import type { BoardResponse, Challenge, InitResponse, Stats } from '../shared/api';
 import {
   CHALLENGE_MIN_CUTS,
   MAX_CUTS,
   MAX_STROKE_POINTS,
   NO_TWIST,
-  applyCut,
+  MAX_KEEP_POINTS,
   blockShape,
-  carveCuts,
   challengeProblem,
   dayNumber,
   extendStroke,
@@ -22,10 +21,12 @@ import {
   practicePuzzle,
   puzzleForDay,
   randomRotation,
+  safeApplyCut,
+  safeCarve,
+  safeSplit,
   scoreShapes,
   shapeCentroid,
   simplify,
-  splitShape,
   toFlat,
   twistLabel,
   type Cut,
@@ -35,7 +36,7 @@ import {
   type Twist,
   type Vec,
 } from '../shared/geometry';
-import { fetchBoard, fetchInit, postChallenge as publishChallengeReq, postSubmit } from './net';
+import { HttpError, fetchBoard, fetchInit, postChallenge as publishChallengeReq, postSubmit } from './net';
 import {
   CanvasRenderer,
   GLRenderer,
@@ -130,6 +131,10 @@ const S = {
   create: { material: 'marble' as Material, kind: 'rotate' as TwistKind, rot: Math.PI / 2 },
 };
 
+let submitting = false;
+/** Score shown when a carving was scored locally but not saved (guest). */
+let localScore: number | null = null;
+
 const isChallengePost = () => !!S.challenge;
 const isOwnChallenge = () =>
   !!S.challenge && !!S.init?.username && S.init.username === S.challenge.creator;
@@ -138,7 +143,7 @@ const isOwnChallenge = () =>
 const postPuzzle = () => {
   if (S.challenge) {
     return {
-      target: carveCuts(S.challenge.cuts),
+      target: safeCarve(S.challenge.cuts) ?? [],
       material: S.challenge.material,
       twist: { rot: S.challenge.rot, mirror: S.challenge.mirror },
       seed: hashString(`ch:${S.challenge.id}`),
@@ -197,18 +202,25 @@ const currentShape = (): Shape => S.shapes[S.shapes.length - 1]!;
 const setCuts = (cuts: Cut[]) => {
   S.cuts = [...cuts];
   S.shapes = [blockShape()];
-  for (const c of S.cuts) S.shapes.push(applyCut(currentShape(), c));
+  for (const c of S.cuts) S.shapes.push(safeApplyCut(currentShape(), c) ?? currentShape());
 };
 
 const lineStroke = (a: Vec, b: Vec): Vec[] => [a, b];
 
-/** Re-split the current shape along the staged stroke and pick default pieces. */
+let stageDirty = false;
+/** Mark the staged cut's geometry stale; it's recomputed lazily (≤ once per frame). */
 const restage = () => {
+  stageDirty = true;
+};
+/** Re-split the current shape along the staged stroke and pick default pieces. */
+const ensureStaged = () => {
   const st = S.staged;
-  if (!st) return;
+  if (!st || !stageDirty) return;
+  stageDirty = false;
   if (st.tool === 'line') st.stroke = lineStroke(st.a, st.b);
   const len = Math.hypot(st.b.x - st.a.x, st.b.y - st.a.y);
-  st.pieces = st.stroke.length >= 2 && len > 1e-3 ? meaningfulPieces(splitShape(currentShape(), st.stroke)) : [];
+  const split = st.stroke.length >= 2 && len > 1e-3 ? safeSplit(currentShape(), st.stroke) : null;
+  st.pieces = split ? meaningfulPieces(split) : [];
   let big = 0;
   st.pieces.forEach((p, i) => {
     if (polygonArea(p) > polygonArea(st.pieces[big]!)) big = i;
@@ -217,10 +229,11 @@ const restage = () => {
 };
 
 const stagedValid = () => {
+  ensureStaged();
   const st = S.staged;
   if (!st || st.pieces.length < 2) return false;
   const kept = st.keep.filter(Boolean).length;
-  return kept > 0 && kept < st.pieces.length;
+  return kept > 0 && kept < st.pieces.length && kept <= MAX_KEEP_POINTS;
 };
 
 let doomedCache: { st: Staged | null; keep: string; pieces: Polygon[]; shape: Shape | null } = {
@@ -242,6 +255,7 @@ const doomedShape = (): Shape | null => {
 };
 
 const render = () => {
+  ensureStaged();
   renderer.draw(
     {
       shape: currentShape(),
@@ -403,6 +417,7 @@ const syncTools = () => {
 };
 
 const updateHud = () => {
+  ensureStaged();
   syncTools();
   const used = S.cuts.length;
   const left = MAX_CUTS - used;
@@ -434,9 +449,10 @@ const updateHud = () => {
     submitBtn.textContent = isOwnChallenge() ? 'Your challenge' : 'View results';
   } else {
     // Finished early? One tap submits with the remaining cuts unused.
-    submitBtn.disabled = used === 0 || S.animating;
-    submitBtn.textContent =
-      S.mode === 'practice'
+    submitBtn.disabled = used === 0 || S.animating || submitting;
+    submitBtn.textContent = submitting
+      ? 'Submitting…'
+      : S.mode === 'practice'
         ? 'Score it'
         : left > 0 && used > 0
           ? `Submit early · ${left} unused`
@@ -446,7 +462,12 @@ const updateHud = () => {
   let h = '';
   if (S.locked) h = '';
   else if (staged && !valid)
-    h = S.staged!.pieces.length < 2 ? `That ${S.staged!.tool === 'free' ? 'stroke' : 'line'} misses the block` : 'Keep at least one piece';
+    h =
+      S.staged!.pieces.length < 2
+        ? `That ${S.staged!.tool === 'free' ? 'stroke' : 'line'} misses the block`
+        : S.staged!.keep.filter(Boolean).length > MAX_KEEP_POINTS
+          ? 'Too many pieces. Try a simpler cut'
+          : 'Keep at least one piece';
   else if (staged) h = 'Tap a piece to choose what falls';
   else if (left === 0) h = S.mode === 'create' ? 'Done? Post it!' : 'Out of cuts. Submit, or undo to rethink';
   else if (used === 0)
@@ -467,7 +488,9 @@ const updateHud = () => {
         : isOwnChallenge()
           ? `YOUR CHALLENGE · ${S.init?.participants ?? 0} PLAYED`
           : S.locked
-            ? `SUBMITTED · ${S.init?.mine?.score ?? ''}%`
+            ? S.init?.mine
+              ? `SUBMITTED · ${S.init.mine.score}%`
+              : `NOT RANKED · ${localScore ?? 0}%`
             : '';
   badge.classList.toggle('hidden', !badgeText);
   badge.textContent = badgeText;
@@ -565,6 +588,10 @@ const local = (e: PointerEvent) => {
   const r = stage.getBoundingClientRect();
   return { x: e.clientX - r.left, y: e.clientY - r.top };
 };
+const clampW = (v: Vec): Vec => ({
+  x: Math.max(-2, Math.min(2, v.x)),
+  y: Math.max(-2, Math.min(2, v.y)),
+});
 
 const snapAngle = (a: Vec, b: Vec): Vec => {
   const ang = Math.atan2(b.y - a.y, b.x - a.x);
@@ -595,7 +622,7 @@ stage.addEventListener('pointerdown', (e) => {
   }
   stage.setPointerCapture(e.pointerId);
   const p = local(e);
-  const w = view.toWorld(p.x, p.y);
+  const w = clampW(view.toWorld(p.x, p.y));
   if (S.staged?.tool === 'line') {
     const hitR = e.pointerType === 'mouse' ? 16 : 30;
     for (const which of ['a', 'b'] as const) {
@@ -619,7 +646,7 @@ stage.addEventListener('pointermove', (e) => {
   const d = S.drag;
   if (!d || d.id !== e.pointerId) return;
   const p = local(e);
-  const w = view.toWorld(p.x, p.y);
+  const w = clampW(view.toWorld(p.x, p.y));
   if (d.kind === 'press') {
     if (Math.hypot(p.x - d.sx, p.y - d.sy) < 8) return;
     S.staged = null;
@@ -669,8 +696,11 @@ const endDrag = (e: PointerEvent) => {
       const next = [...st.keep];
       next[i] = !next[i];
       const kept = next.filter(Boolean).length;
-      if (kept === 0) flashHint('Keep at least one piece');
-      else if (kept === next.length) {
+      if (kept === 0) {
+        // the tapped piece was the only one kept: make it fall, keep the rest
+        st.keep = st.keep.map((k) => !k);
+        st.flipped = !st.flipped;
+      } else if (kept === next.length) {
         // tapping the last falling piece: swap which side falls instead
         st.keep = st.keep.map((k) => !k);
         st.flipped = !st.flipped;
@@ -726,7 +756,11 @@ const confirmCut = () => {
   const removed = st.pieces.filter((_, i) => !st.keep[i]);
   const cut: Cut = { pts: toFlat(st.stroke), keep: toFlat(kept.map(interiorPoint)) };
   // Re-derive through the same code path the server uses, so what you see is what's scored.
-  const next = applyCut(before, cut);
+  const next = safeApplyCut(before, cut);
+  if (!next || !next.length) {
+    flashHint('That cut could not be made. Try a slightly different one');
+    return;
+  }
   S.cuts.push(cut);
   S.shapes.push(next);
   S.staged = null;
@@ -884,7 +918,7 @@ const submit = async () => {
     if (!isOwnChallenge()) showResults();
     return;
   }
-  if (!S.cuts.length || S.animating) return;
+  if (!S.cuts.length || S.animating || submitting) return;
   S.armedSubmit = 0;
   S.staged = null;
   const score = scoreShapes(currentShape(), S.target);
@@ -898,24 +932,39 @@ const submit = async () => {
     return;
   }
 
-  if (!S.init?.username) {
+  const asGuest = () => {
+    localScore = score;
     S.locked = true;
     drawTargetWall();
     updateHud();
     showResults({ score, guest: true });
+  };
+  if (S.init && !S.init.username) {
+    asGuest();
     return;
   }
 
+  submitting = true;
   submitBtn.disabled = true;
   submitBtn.textContent = 'Submitting…';
   try {
-    const res = await postSubmit(S.cuts);
+    const res = await withTimeoutRetry(() => postSubmit(S.cuts));
     S.stats = res.stats;
+    const base: InitResponse = S.init ?? {
+      type: 'init',
+      puzzle: S.challenge ? { kind: 'challenge', challenge: S.challenge } : { kind: 'daily', day: S.day, number: dayNumber(S.day) },
+      today: S.day,
+      username: null,
+      participants: 0,
+      mine: null,
+      stats: null,
+      topScore: null,
+    };
     S.init = {
-      ...S.init,
+      ...base,
       participants: res.participants,
       mine: {
-        username: S.init.username,
+        username: base.username ?? 'you',
         score: res.score,
         cuts: [...S.cuts],
         ts: Date.now(),
@@ -930,8 +979,21 @@ const submit = async () => {
     requestRender();
     showResults();
   } catch (err) {
-    toast(err instanceof Error ? err.message : 'Could not submit');
+    if (err instanceof HttpError && err.status === 401) asGuest();
+    else toast(err instanceof Error ? err.message : 'Could not submit');
+  } finally {
+    submitting = false;
     updateHud();
+  }
+};
+
+/** Submissions are idempotent server-side (one per player), so a retry is safe. */
+const withTimeoutRetry = async <T>(fn: () => Promise<T>): Promise<T> => {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof HttpError && (err.status === 0 || err.status >= 500)) return fn();
+    throw err;
   }
 };
 
@@ -944,7 +1006,7 @@ const publish = async () => {
     flashHint(problem);
     return;
   }
-  if (!S.init?.username) {
+  if (S.init && !S.init.username) {
     toast('Log in to post a challenge');
     showLoginPrompt();
     return;
@@ -964,6 +1026,7 @@ const publish = async () => {
     S.board = null;
     showPublished(res.url);
   } catch (err) {
+    if (err instanceof HttpError && err.status === 401) showLoginPrompt();
     toast(err instanceof Error ? err.message : 'Could not post your challenge');
   } finally {
     S.publishing = false;
@@ -1141,11 +1204,31 @@ const share = async (score: number) => {
     ? `CARVE challenge by u/${S.challenge.creator}`
     : `CARVE #${dayNumber(S.day)} · ${cap(S.material)}`;
   const text = `${head} · ${twistLabel(S.twist)}\n🗿 ${score}% match · ${S.cuts.length}/${MAX_CUTS} cuts\n${bar}`;
+  if (await copyText(text)) toast('Result copied. Paste it in the comments!');
+  else toast('Copy not available here');
+};
+
+const copyText = async (text: string): Promise<boolean> => {
   try {
     await navigator.clipboard.writeText(text);
-    toast('Result copied. Paste it in the comments!');
+    return true;
   } catch {
-    toast('Copy not available here');
+    // Fallback for embedded views where the async clipboard API is blocked.
+    const ta = el('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.append(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch {
+      ok = false;
+    }
+    ta.remove();
+    return ok;
   }
 };
 
@@ -1210,7 +1293,7 @@ const renderGallery = (b: BoardResponse) => {
     g.append(el('div', 'empty', ch ? 'Nobody has matched it yet. Be the first!' : 'No carvings yet. Be the first sculptor today!'));
   } else {
     const grid = el('div', 'grid');
-    const todo: [HTMLCanvasElement, Shape][] = [];
+    const todo: [HTMLCanvasElement, Cut[]][] = [];
     for (const entry of b.top) {
       const card = el('div', `card${entry.username === S.init?.username ? ' me' : ''}`);
       const c = el('canvas');
@@ -1221,12 +1304,19 @@ const renderGallery = (b: BoardResponse) => {
       capEl.append(el('span', 'who', `u/${entry.username}`), el('span', 'pct', `${entry.score}%`));
       card.append(capEl);
       grid.append(card);
-      todo.push([c, played ? carveCuts(entry.cuts) : []]);
+      todo.push([c, entry.cuts]);
     }
     g.append(grid);
-    requestAnimationFrame(() => {
-      for (const [c, poly] of todo) drawThumb(c, poly, puzzle.target, puzzle.material);
-    });
+    const drawSome = () => {
+      if (!g.contains(grid)) return; // gallery re-rendered meanwhile
+      const t0 = performance.now();
+      while (todo.length && performance.now() - t0 < 8) {
+        const [c, cuts] = todo.shift()!;
+        drawThumb(c, played ? (safeCarve(cuts) ?? []) : [], puzzle.target, puzzle.material);
+      }
+      if (todo.length) requestAnimationFrame(drawSome);
+    };
+    requestAnimationFrame(drawSome);
   }
 
   // Community challenges: player-made puzzles to play next.
@@ -1309,9 +1399,12 @@ window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closeSheet();
     return;
   }
+  if ($('viewPlay').classList.contains('hidden') || e.altKey) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
     e.preventDefault();
     undo();
+  } else if (e.ctrlKey || e.metaKey) {
+    return;
   } else if (e.key === 'Enter' && S.staged) {
     e.preventDefault();
     confirmCut();
@@ -1348,7 +1441,24 @@ const boot = async () => {
     }
     S.stats = S.init.stats;
   } catch (err) {
-    console.warn('init failed; playing offline', err);
+    console.warn('init failed', err);
+    if (isChallengePostData() && !S.challenge?.cuts.length) {
+      // Without the server we don't know this challenge's shape: don't guess.
+      const l = $('loading');
+      l.textContent = 'Couldn’t load this challenge. Tap to retry';
+      l.style.cursor = 'pointer';
+      l.addEventListener(
+        'click',
+        () => {
+          l.textContent = 'CARVE';
+          l.style.cursor = '';
+          void boot();
+        },
+        { once: true }
+      );
+      return;
+    }
+    toast('You seem to be offline. Your carving will be saved when you submit');
   }
   $('loading').remove();
   $('app').classList.remove('hidden');

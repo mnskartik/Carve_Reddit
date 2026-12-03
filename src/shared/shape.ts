@@ -251,6 +251,35 @@ export const applyCut = (s: Shape, cut: Cut): Shape => {
 export const carveCuts = (cuts: readonly Cut[]): Shape =>
   cuts.reduce<Shape>((s, c) => applyCut(s, c), blockShape());
 
+/**
+ * Like carveCuts, but returns null instead of throwing on degenerate geometry
+ * (polygon booleans can fail on pathological, e.g. hand-crafted, input).
+ */
+export const safeCarve = (cuts: readonly Cut[]): Shape | null => {
+  try {
+    return carveCuts(cuts);
+  } catch {
+    return null;
+  }
+};
+
+/** Split, or null if the geometry library rejects the input. */
+export const safeSplit = (s: Shape, stroke: readonly Vec[]): Polygon[] | null => {
+  try {
+    return splitShape(s, stroke);
+  } catch {
+    return null;
+  }
+};
+
+export const safeApplyCut = (s: Shape, cut: Cut): Shape | null => {
+  try {
+    return applyCut(s, cut);
+  } catch {
+    return null;
+  }
+};
+
 export const intersectShapes = (a: Shape, b: Shape): Shape =>
   a.length && b.length ? pc.intersection(a, b) : [];
 export const subtractShapes = (a: Shape, b: Shape): Shape =>
@@ -258,9 +287,13 @@ export const subtractShapes = (a: Shape, b: Shape): Shape =>
 
 export const iouShapes = (a: Shape, b: Shape): number => {
   if (!a.length || !b.length) return 0;
-  const inter = shapeArea(pc.intersection(a, b));
-  const uni = shapeArea(pc.union(a, b));
-  return uni > 0 ? inter / uni : 0;
+  try {
+    const inter = shapeArea(pc.intersection(a, b));
+    const uni = shapeArea(pc.union(a, b));
+    return uni > 0 ? Math.min(1, inter / uni) : 0;
+  } catch {
+    return 0;
+  }
 };
 
 export const scoreShapes = (carved: Shape, target: Shape): number =>

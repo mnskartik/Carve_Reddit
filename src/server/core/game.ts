@@ -1,12 +1,12 @@
 import { context, reddit, redis } from '@devvit/web/server';
 import type { BoardEntry, Challenge, ChallengeSummary, Stats, Submission } from '../../shared/api';
 import {
-  carveCuts,
   dayKeyFor,
   dayNumber,
   isDayKey,
   packCuts,
   puzzleForDay,
+  safeCarve,
   scoreShapes,
   twistLabel,
   type Cut,
@@ -18,6 +18,7 @@ const k = {
   scores: (scope: string) => `carve:${scope}:scores`,
   subs: (scope: string) => `carve:${scope}:subs`,
   dayPost: (day: string) => `carve:day:${day}:post`,
+  dayClaims: 'carve:day:claims',
   flaired: 'carve:flaired',
   post: (postId: string) => `carve:post:${postId}`,
   user: (name: string) => `carve:user:${name}`,
@@ -68,7 +69,7 @@ const scopeStart = (s: Scope) =>
   s.kind === 'daily' ? Date.parse(`${s.day}T00:00:00Z`) : s.challenge.created;
 
 export const scopeTarget = (s: Scope) =>
-  s.kind === 'daily' ? puzzleForDay(s.day).target : carveCuts(s.challenge.cuts);
+  s.kind === 'daily' ? puzzleForDay(s.day).target : (safeCarve(s.challenge.cuts) ?? []);
 
 /** Rank key: score first, then earlier submission wins ties. */
 const rankScore = (score: number, ts: number, start: number): number => {
@@ -113,7 +114,9 @@ export const submit = async (scope: Scope, username: string, cuts: Cut[]) => {
   if (existing) {
     return { submission: existing, already: true };
   }
-  const score = scoreShapes(carveCuts(cuts), scopeTarget(scope));
+  const carved = safeCarve(cuts);
+  if (!carved) return { submission: null, already: false };
+  const score = scoreShapes(carved, scopeTarget(scope));
   const ts = Date.now();
   const submission: Submission = { username, score, cuts: packCuts(cuts), ts };
 
@@ -220,6 +223,20 @@ export const createChallenge = async (
     return { ok: false, message: `You can post ${MAX_CHALLENGES_PER_DAY} challenges a day. Come back tomorrow!` };
   }
 
+  try {
+    return { ok: true, challenge: await postChallenge(creator, cuts, material, twist) };
+  } catch (err) {
+    await redis.incrBy(limitKey, -1);
+    throw err;
+  }
+};
+
+const postChallenge = async (
+  creator: string,
+  cuts: Cut[],
+  material: Material,
+  twist: Twist
+): Promise<Challenge> => {
   const seq = await redis.incrBy(k.challengeSeq, 1);
   const id = seq.toString(36);
   const packed = packCuts(cuts);
@@ -249,7 +266,7 @@ export const createChallenge = async (
     redis.set(k.challenge(id), JSON.stringify(challenge)),
     redis.zAdd(k.challenges, { member: id, score: created }),
   ]);
-  return { ok: true, challenge };
+  return challenge;
 };
 
 // ---------------------------------------------------------------- posts
@@ -257,6 +274,14 @@ export const createChallenge = async (
 export const createDailyPost = async (day = today()) => {
   const existing = await redis.get(k.dayPost(day));
   if (existing) return { id: existing, created: false };
+  // Claim the day atomically so overlapping scheduler/menu/install runs can't double-post.
+  const claimed = await redis.hSetNX(k.dayClaims, day, String(Date.now()));
+  if (!claimed) {
+    const claimedAt = Number((await redis.hGet(k.dayClaims, day)) ?? 0);
+    // A claim older than 2 minutes without a post means that attempt failed: take over.
+    if (Date.now() - claimedAt < 120_000) return { id: '', created: false };
+    await redis.hSet(k.dayClaims, { [day]: String(Date.now()) });
+  }
   const n = dayNumber(day);
   const puzzle = puzzleForDay(day);
   const post = await reddit.submitCustomPost({

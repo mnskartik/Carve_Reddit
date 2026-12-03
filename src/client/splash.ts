@@ -1,7 +1,7 @@
 import './styles.css';
 import { requestExpandedMode } from '@devvit/web/client';
 import type { Challenge } from '../shared/api';
-import { carveCuts, dayNumber, puzzleForDay, twistLabel } from '../shared/geometry';
+import { dayNumber, puzzleForDay, safeCarve, twistLabel } from '../shared/geometry';
 import { drawWall } from './render/silhouette';
 import { initialDay, isChallengePost, postChallenge } from './postDay';
 import { fetchInit } from './net';
@@ -21,7 +21,7 @@ const paint = () => {
     $('matName').textContent = `${cap(ch.material)} · ${twistLabel(twist)}`;
     $('kicker').textContent = `Community challenge · by u/${ch.creator}`;
     $('desc').textContent = `u/${ch.creator} carved this shadow. Can you match it in five cuts?`;
-    drawWall($('wall') as HTMLCanvasElement, { target: carveCuts(ch.cuts), twist, ghostBlock: true });
+    drawWall($('wall') as HTMLCanvasElement, { target: safeCarve(ch.cuts) ?? [], twist, ghostBlock: true });
     return;
   }
   if (isChallengePost()) {

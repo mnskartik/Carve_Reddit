@@ -56,5 +56,8 @@
   },
   "dev": {
     "subreddit": "crave_game_dev"
+  },
+  "marketingAssets": {
+    "icon": "assets/icon.png"
   }
 }
