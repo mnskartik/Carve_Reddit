@@ -1,7 +1,9 @@
-// Single full-screen-quad fragment shader that ray-marches nothing: the carved
-// block is a convex polygon (box ∩ ≤5 half-planes), so its signed distance is
-// just a max() of plane distances. That gives us an exact bevel, a pseudo-3D
-// extruded side, soft shadow and procedural materials in one cheap pass.
+// One full-screen-quad fragment shader. The carved shape can be any outline
+// (straight or freehand cuts), so it is rasterised on the CPU into a mask
+// texture at roughly screen resolution:
+//   R = current shape, G = falling piece (in its original place), B = doomed preview.
+// The shader samples that mask for the top face, a bevel (edge taps), the
+// extruded side (sweep along EXT), a soft shadow, and procedural materials.
 
 export const VERT = `
 attribute vec2 a_pos;
@@ -17,21 +19,25 @@ precision mediump float;
 
 uniform vec3 u_view;      // centre px x, centre px y, px per world unit
 uniform vec2 u_wc;        // world point at centre
-uniform vec4 u_planes[5]; // nx, ny, d, unused
-uniform float u_n;        // active planes on main shape
-uniform vec4 u_fallPlane; // keep-plane of cut that removes the falling piece; w = active
-uniform float u_fallN;    // planes preceding the falling cut
-uniform vec4 u_fallX;     // dx, dy, angle, alpha
+uniform sampler2D u_mask;
+uniform vec4 u_rect;      // mask world rect: min x, min y, width, height
+uniform vec4 u_fallX;     // dx, dy, angle, alpha (alpha 0 = no falling piece)
 uniform vec2 u_pivot;
-uniform vec4 u_prev;      // preview keep-plane; w = active
 uniform float u_mat;      // 0 marble, 1 wood, 2 ice
 uniform float u_seed;
-uniform vec2 u_sup;       // main shape support along +M / -M
-uniform vec2 u_supF;      // falling piece support along +M / -M
+uniform vec4 u_box;       // bounds of the shape incl. extrusion: min x, min y, max x, max y
+uniform vec4 u_boxF;      // same for the falling piece (in its own frame)
 
-const vec2 HB = vec2(0.5, 0.62);
 const vec2 EXT = vec2(0.075, -0.055);
-const vec2 M = vec2(0.59137, 0.80641); // unit normal perpendicular to EXT
+const vec3 R = vec3(1.0, 0.0, 0.0);
+const vec3 G = vec3(0.0, 1.0, 0.0);
+
+vec3 S(vec2 p) {
+  vec2 uv = (p - u_rect.xy) / u_rect.zw;
+  if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return vec3(0.0);
+  return texture2D(u_mask, uv).rgb;
+}
+float M(vec2 p, vec3 c) { return dot(S(p), c); }
 
 float hash(vec2 p) {
   p = fract(p * vec2(123.34, 456.21));
@@ -54,63 +60,6 @@ float fbm(vec2 p) {
     a *= 0.5;
   }
   return s;
-}
-
-// Signed distance (exact inside) and outward normal of the nearest edge.
-float sdf(vec2 p, float n, vec4 extra, out vec2 nrm) {
-  vec2 q = abs(p) - HB;
-  float d;
-  if (q.x > q.y) { d = q.x; nrm = vec2(sign(p.x), 0.0); }
-  else { d = q.y; nrm = vec2(0.0, sign(p.y)); }
-  for (int i = 0; i < 5; i++) {
-    if (float(i) >= n) break;
-    vec4 pl = u_planes[i];
-    float e = dot(pl.xy, p) - pl.z;
-    if (e > d) { d = e; nrm = pl.xy; }
-  }
-  if (extra.w > 0.5) {
-    float e = dot(extra.xy, p) - extra.z;
-    if (e > d) { d = e; nrm = extra.xy; }
-  }
-  return d;
-}
-
-// One constraint of the extruded (swept) solid: n·(p - tE) <= dd for some t in [0,1].
-// Updates the swept signed distance and the feasible t-interval (lo, hi).
-void sweep(vec2 p, vec2 n, float dd, inout float sd, inout float lo, inout float hi, inout vec2 sn) {
-  float a = dot(n, EXT);
-  float b = dot(n, p) - dd;
-  sd = max(sd, b - max(a, 0.0));
-  if (a > 1e-5) {
-    float t = b / a;
-    if (t > lo) { lo = t; sn = n; }
-  } else if (a < -1e-5) {
-    hi = min(hi, b / a);
-  } else if (b > 0.0) {
-    lo = 2.0;
-  }
-}
-
-// Exact Minkowski sum of the convex shape with segment [0, EXT].
-// Returns signed distance; t = first slice containing p; sn = visible side normal.
-float swept(vec2 p, float n, vec4 extra, vec2 sup, out float t, out vec2 sn) {
-  float sd = -1e5;
-  float lo = 0.0;
-  float hi = 1.0;
-  sn = vec2(1.0, 0.0);
-  sweep(p, vec2(1.0, 0.0), HB.x, sd, lo, hi, sn);
-  sweep(p, vec2(-1.0, 0.0), HB.x, sd, lo, hi, sn);
-  sweep(p, vec2(0.0, 1.0), HB.y, sd, lo, hi, sn);
-  sweep(p, vec2(0.0, -1.0), HB.y, sd, lo, hi, sn);
-  for (int i = 0; i < 5; i++) {
-    if (float(i) >= n) break;
-    sweep(p, u_planes[i].xy, u_planes[i].z, sd, lo, hi, sn);
-  }
-  if (extra.w > 0.5) sweep(p, extra.xy, extra.z, sd, lo, hi, sn);
-  sd = max(sd, dot(M, p) - sup.x);
-  sd = max(sd, -dot(M, p) - sup.y);
-  t = clamp(lo, 0.0, 1.0);
-  return sd;
 }
 
 vec3 material(vec2 p) {
@@ -153,45 +102,71 @@ vec3 material(vec2 p) {
 }
 
 vec3 tint(vec3 col, vec2 p) {
-  if (u_prev.w > 0.5 && dot(u_prev.xy, p) - u_prev.z > 0.0) {
+  if (S(p).b > 0.5) {
     float hatch = step(0.5, fract((p.x - p.y) * 28.0));
     return mix(col, vec3(1.0, 0.32, 0.26), 0.38 + 0.16 * hatch);
   }
   return col;
 }
 
-// Returns premultiplied colour of one extruded shape at world point p.
-vec4 shape(vec2 p, float n, vec4 extra, vec2 sup, float aa, bool preview) {
-  vec2 nrm;
-  float d = sdf(p, n, extra, nrm);
+// Premultiplied colour of one extruded shape (mask channel c) at world point p.
+vec4 shape(vec2 p, vec3 c, bool preview) {
+  float m = M(p, c);
   vec4 outc = vec4(0.0);
   vec3 L = normalize(vec3(-0.45, 0.65, 0.85));
 
-  // --- extruded side (analytic sweep: exact, no sampling)
-  if (d > -aa) {
-    float t;
-    vec2 sn;
-    float sd = swept(p, n, extra, sup, t, sn);
-    float sa = 1.0 - smoothstep(-aa, aa, sd);
-    if (sa > 0.0) {
+  // --- extruded side: sweep the mask back along EXT
+  if (m < 0.999) {
+    float best = 0.0;
+    float tHit = -1.0;
+    for (int i = 1; i <= 20; i++) {
+      float t = float(i) / 20.0;
+      float mt = M(p - t * EXT, c);
+      best = max(best, mt);
+      if (mt > 0.5 && tHit < 0.0) tHit = t;
+    }
+    if (best > 0.003) {
+      float t = tHit < 0.0 ? 1.0 : tHit;
+      // refine the first slice that reaches p, so shading is continuous
+      if (tHit > 0.0) {
+        float lo = t - 0.05;
+        float hi = t;
+        for (int k = 0; k < 4; k++) {
+          float mid = 0.5 * (lo + hi);
+          if (M(p - mid * EXT, c) > 0.5) hi = mid; else lo = mid;
+        }
+        t = hi;
+      }
       vec2 q = p - t * EXT;
+      float h = 0.012;
+      vec2 g = vec2(M(q + vec2(h, 0.0), c) - M(q - vec2(h, 0.0), c),
+                    M(q + vec2(0.0, h), c) - M(q - vec2(0.0, h), c));
+      vec2 sn = length(g) > 1e-3 ? -normalize(g) : normalize(EXT);
       vec3 N = normalize(vec3(sn, 0.25));
       float lit = 0.38 + 0.55 * max(dot(N, L), 0.0);
       vec3 sc = material(q) * lit * (1.0 - 0.3 * t);
       if (u_mat > 1.5) sc = sc * 1.25 + vec3(0.05, 0.1, 0.14);
       if (preview) sc = tint(sc, q);
-      float alpha = u_mat > 1.5 ? 0.85 : 1.0;
-      outc = vec4(sc * sa * alpha, sa * alpha);
+      float alpha = (u_mat > 1.5 ? 0.85 : 1.0) * best;
+      outc = vec4(sc * alpha, alpha);
     }
   }
 
-  // --- top face with bevel
-  float ta = 1.0 - smoothstep(-aa, aa, d);
-  if (ta > 0.0) {
-    vec3 base = material(p);
+  // --- top face with a bevel estimated from edge taps
+  if (m > 0.001) {
     float bw = 0.02;
-    float b = clamp(1.0 + d / bw, 0.0, 1.0);
-    b = b * b;
+    float acc = 0.0;
+    vec2 gs = vec2(0.0);
+    for (int k = 0; k < 8; k++) {
+      float a = float(k) * 0.7853982;
+      vec2 d = vec2(cos(a), sin(a));
+      float mk = M(p + d * bw, c);
+      acc += mk;
+      gs += d * (1.0 - mk);
+    }
+    float b = clamp((1.0 - acc / 8.0) * 2.2, 0.0, 1.0);
+    vec2 nrm = length(gs) > 1e-3 ? normalize(gs) : vec2(0.0);
+    vec3 base = material(p);
     vec3 N = normalize(vec3(nrm * b * 1.1, 1.0));
     float diff = max(dot(N, L), 0.0);
     vec3 H = normalize(L + vec3(0.0, 0.0, 1.0));
@@ -201,14 +176,13 @@ vec4 shape(vec2 p, float n, vec4 extra, vec2 sup, float aa, bool preview) {
     vec3 col = base * (0.42 + 0.62 * diff) + spec;
     if (u_mat > 1.5) {
       // ice: bright rim + a hint of depth toward the middle
-      col += vec3(0.25, 0.35, 0.4) * smoothstep(-0.06, 0.0, d);
-      col *= 0.92 + 0.08 * smoothstep(-0.35, 0.0, d);
+      col += vec3(0.25, 0.35, 0.4) * b;
+      col *= 0.92 + 0.08 * b;
     }
-    // gentle spotlight falloff from top-left
     col *= 1.04 - 0.16 * clamp(length(p - vec2(-0.3, 0.5)) * 0.6, 0.0, 1.0);
     if (preview) col = tint(col, p);
-    float alpha = u_mat > 1.5 ? 0.9 : 1.0;
-    vec4 top = vec4(col * ta * alpha, ta * alpha);
+    float alpha = (u_mat > 1.5 ? 0.9 : 1.0) * m;
+    vec4 top = vec4(col * alpha, alpha);
     outc = top + outc * (1.0 - top.a);
   }
   return outc;
@@ -216,26 +190,28 @@ vec4 shape(vec2 p, float n, vec4 extra, vec2 sup, float aa, bool preview) {
 
 void main() {
   vec2 p = (gl_FragCoord.xy - u_view.xy) / u_view.z + u_wc;
-  float aa = 1.0 / u_view.z;
-  vec4 none = vec4(0.0);
 
-  // soft contact shadow on the floor/wall behind the block
-  vec2 sn;
-  float sd = sdf(p - vec2(0.05, -0.07), u_n, none, sn);
-  float sh = (1.0 - smoothstep(-0.03, 0.09, sd)) * 0.42;
+  // soft contact shadow
+  vec2 so = p - vec2(0.05, -0.07);
+  float sh = (M(so, R) * 0.4 + M(so + vec2(0.03, 0.0), R) * 0.15 + M(so - vec2(0.03, 0.0), R) * 0.15
+            + M(so + vec2(0.0, 0.03), R) * 0.15 + M(so - vec2(0.0, 0.03), R) * 0.15) * 0.42;
   vec4 col = vec4(0.0, 0.0, 0.0, sh);
 
-  vec4 mainC = shape(p, u_n, none, u_sup, aa, true);
-  col = mainC + col * (1.0 - mainC.a);
+  // skip pixels outside the shape's bounds (cheap and exact)
+  if (p.x > u_box.x && p.y > u_box.y && p.x < u_box.z && p.y < u_box.w) {
+    vec4 mainC = shape(p, R, true);
+    col = mainC + col * (1.0 - mainC.a);
+  }
 
-  if (u_fallPlane.w > 0.5 && u_fallX.w > 0.0) {
+  if (u_fallX.w > 0.0) {
     float c = cos(-u_fallX.z);
     float s = sin(-u_fallX.z);
     vec2 r = p - u_pivot - u_fallX.xy;
     vec2 fp = vec2(c * r.x - s * r.y, s * r.x + c * r.y) + u_pivot;
-    vec4 inv = vec4(-u_fallPlane.xyz, 1.0);
-    vec4 fc = shape(fp, u_fallN, inv, u_supF, aa, false) * u_fallX.w;
-    col = fc + col * (1.0 - fc.a);
+    if (fp.x > u_boxF.x && fp.y > u_boxF.y && fp.x < u_boxF.z && fp.y < u_boxF.w) {
+      vec4 fc = shape(fp, G, false) * u_fallX.w;
+      col = fc + col * (1.0 - fc.a);
+    }
   }
   gl_FragColor = col;
 }

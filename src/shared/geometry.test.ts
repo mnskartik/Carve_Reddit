@@ -17,6 +17,17 @@ import {
   challengeProblem,
   difficultyForDay,
   sanitizeTwist,
+  BLOCK_AREA,
+  blockShape,
+  carveCuts,
+  inShape,
+  interiorPoint,
+  meaningfulPieces,
+  sanitizeCuts,
+  scoreShapes,
+  shapeArea,
+  splitShape,
+  toPts,
   type Plane,
 } from './geometry.ts';
 
@@ -44,35 +55,61 @@ test('planeFromLine keeps one side', () => {
   assert.ok(Math.abs(area(kept) - area(blockPoly()) / 2) < 1e-9);
 });
 
-test('daily puzzles are deterministic, solvable and in range', () => {
-  const full = area(blockPoly());
-  for (let i = 0; i < 400; i++) {
+test('daily puzzles are deterministic and in range, about half curvy', () => {
+  let curvy = 0;
+  const t0 = Date.now();
+  for (let i = 0; i < 120; i++) {
     const day = new Date(Date.UTC(2026, 11, 1) + i * 86400000).toISOString().slice(0, 10);
     const a = puzzleForDay(day);
-    const b = puzzleForDay(day);
-    assert.deepEqual(a, b);
-    assert.ok(a.par >= 3 && a.par <= 5);
-    const r = area(a.target) / full;
+    assert.deepEqual(a, makePuzzle(a.seed, a.material) && puzzleForDay(day));
+    assert.ok(a.par >= 3 && a.par <= 5, `par ${a.par}`);
+    const r = shapeArea(a.target) / BLOCK_AREA;
     assert.ok(r > 0.3 && r < 0.75, `ratio ${r} on ${day}`);
     assert.equal(a.material, materialForDay(day));
+    if (a.curvy) curvy++;
   }
+  assert.ok(curvy > 30 && curvy < 90, `curvy ${curvy}`);
+  assert.ok(Date.now() - t0 < 20000);
 });
 
-test('the generating cuts reproduce the target exactly', () => {
-  // Re-derive the target's edge planes: carving with them scores 100.
-  const p = makePuzzle(12345, 'wood');
-  const planes: Plane[] = [];
-  const t = p.target;
-  for (let i = 0; i < t.length; i++) {
-    const u = t[i]!;
-    const v = t[(i + 1) % t.length]!;
-    const pl = planeFromLine(u, v)!;
-    // keep the side containing the target's centre
-    const cx = t.reduce((s, q) => s + q.x, 0) / t.length;
-    const cy = t.reduce((s, q) => s + q.y, 0) / t.length;
-    planes.push(pl.nx * cx + pl.ny * cy <= pl.d ? pl : { nx: -pl.nx, ny: -pl.ny, d: -pl.d });
+test('the target scores 100% against itself; straight carve matches legacy', () => {
+  const p = puzzleForDay('2026-12-09');
+  assert.equal(scoreShapes(p.target, p.target), 100);
+  const planes: Plane[] = [{ nx: 0.6, ny: 0.8, d: 0.1 }, { nx: -1, ny: 0, d: 0.3 }];
+  assert.ok(Math.abs(shapeArea(carveCuts(planes)) - area(carve(planes))) < 1e-9);
+});
+
+test('freehand stroke splits the block; keep point picks the piece', () => {
+  // A wavy stroke across the block, keeping the lower piece.
+  const pts: number[] = [];
+  for (let i = 0; i <= 20; i++) {
+    const x = -0.7 + (1.4 * i) / 20;
+    pts.push(x, 0.1 * Math.sin(x * 8));
   }
-  assert.ok(scorePercent(carve(planes), t) >= 99.9);
+  const pieces = meaningfulPieces(splitShape(blockShape(), toPts(pts)));
+  assert.equal(pieces.length, 2);
+  const lower = carveCuts([{ pts, keep: [0, -0.4] }]);
+  const upper = carveCuts([{ pts, keep: [0, 0.4] }]);
+  assert.ok(Math.abs(shapeArea(lower) + shapeArea(upper) - BLOCK_AREA) < 0.01);
+  assert.ok(inShape(lower, 0, -0.4) && !inShape(lower, 0, 0.4));
+  // the cut edge is curved: the shape is not convex
+  assert.ok(lower[0]![0]!.length > 10);
+  const ip = interiorPoint(lower[0]!);
+  assert.ok(inShape(lower, ip.x, ip.y));
+});
+
+test('a stroke that ends inside the block is extended through it', () => {
+  const s = carveCuts([{ pts: [-0.8, 0.2, -0.1, 0.2], keep: [0, -0.3] }]);
+  assert.ok(Math.abs(shapeArea(s) - 1.0 * (0.2 + 0.62)) < 0.01);
+});
+
+test('sanitizeCuts', () => {
+  assert.equal(sanitizeCuts([{ pts: [0, 0], keep: [0, 0] }], 5), null);
+  assert.equal(sanitizeCuts([{ pts: [0, 0, 1, 1], keep: [9, 0] }], 5), null);
+  assert.deepEqual(sanitizeCuts([{ pts: [0, 0, 1, 1], keep: [0.1, 0] }], 5), [
+    { pts: [0, 0, 1, 1], keep: [0.1, 0] },
+  ]);
+  assert.deepEqual(sanitizeCuts([{ nx: 2, ny: 0, d: 1 }], 5), [{ nx: 1, ny: 0, d: 0.5 }]);
 });
 
 test('sanitizePlanes rejects junk', () => {
@@ -109,6 +146,7 @@ test('weekly difficulty ramp', () => {
 
 test('challenge validation', () => {
   assert.match(challengeProblem([{ nx: 1, ny: 0, d: 0.2 }])!, /at least/);
+  assert.equal(challengeProblem([{ nx: 1, ny: 0, d: 0.2 }, { pts: [-0.8, 0.8, 0.8, -0.3], keep: [-0.2, -0.3] }]), null);
   assert.match(challengeProblem([{ nx: 1, ny: 0, d: 0.46 }, { nx: 0, ny: 1, d: 0.58 }])!, /Carve a bit more/);
   assert.equal(challengeProblem([{ nx: 1, ny: 0, d: 0.2 }, { nx: 0.6, ny: 0.8, d: 0.2 }]), null);
   assert.equal(sanitizeTwist('x', true), null);

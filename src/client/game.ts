@@ -5,24 +5,33 @@ import type { BoardResponse, Challenge, InitResponse, Stats } from '../shared/ap
 import {
   CHALLENGE_MIN_CUTS,
   MAX_CUTS,
+  MAX_STROKE_POINTS,
   NO_TWIST,
-  area,
-  carve,
-  centroid,
+  applyCut,
+  blockShape,
+  carveCuts,
   challengeProblem,
-  clip,
   dayNumber,
-  flipPlane,
+  extendStroke,
   hashString,
-  planeFromLine,
+  inPolygon,
+  inShape,
+  interiorPoint,
+  meaningfulPieces,
+  polygonArea,
   practicePuzzle,
   puzzleForDay,
   randomRotation,
-  scorePercent,
+  scoreShapes,
+  shapeCentroid,
+  simplify,
+  splitShape,
+  toFlat,
   twistLabel,
+  type Cut,
   type Material,
-  type Plane,
-  type Poly,
+  type Polygon,
+  type Shape,
   type Twist,
   type Vec,
 } from '../shared/geometry';
@@ -32,6 +41,7 @@ import {
   GLRenderer,
   MAT_COLORS,
   View,
+  traceShape,
   type BlockRenderer,
   type Fall,
 } from './render/renderer';
@@ -69,10 +79,26 @@ const confirmBtn = $<HTMLButtonElement>('confirm');
 /** 'post' = this post's ranked puzzle (daily block or a community challenge). */
 type Mode = 'post' | 'practice' | 'create';
 type TwistKind = 'none' | 'rotate' | 'mirror' | 'both';
-type Staged = { a: Vec; b: Vec; userFlip: boolean };
+type Tool = 'line' | 'free';
+/**
+ * A cut waiting for confirmation. `stroke` is what gets cut along (a line's two
+ * points, or the simplified freehand path); the shape splits into `pieces` and
+ * `keep[i]` says which survive.
+ */
+type Staged = {
+  tool: Tool;
+  a: Vec;
+  b: Vec;
+  stroke: Vec[];
+  pieces: Polygon[];
+  keep: boolean[];
+  /** user inverted the default (keep the biggest piece) */
+  flipped: boolean;
+};
 type Drag =
   | { kind: 'press'; id: number; sx: number; sy: number; start: Vec }
   | { kind: 'draw'; id: number; start: Vec }
+  | { kind: 'free'; id: number; path: Vec[] }
   | { kind: 'handle'; id: number; which: 'a' | 'b'; off: Vec };
 type Chip = { x: number; y: number; vx: number; vy: number; r: number; life: number };
 
@@ -83,10 +109,13 @@ const S = {
   challenge: postChallenge() as Challenge | null,
   material: 'marble' as Material,
   seed: 0,
-  target: [] as Poly,
+  target: [] as Shape,
   twist: NO_TWIST as Twist,
   ghost: true,
-  planes: [] as Plane[],
+  cuts: [] as Cut[],
+  /** shapes[i] = the block after i cuts (undo is a pop) */
+  shapes: [blockShape()] as Shape[],
+  tool: 'line' as Tool,
   locked: false,
   staged: null as Staged | null,
   drag: null as Drag | null,
@@ -109,7 +138,7 @@ const isOwnChallenge = () =>
 const postPuzzle = () => {
   if (S.challenge) {
     return {
-      target: carve(S.challenge.planes),
+      target: carveCuts(S.challenge.cuts),
       material: S.challenge.material,
       twist: { rot: S.challenge.rot, mirror: S.challenge.mirror },
       seed: hashString(`ch:${S.challenge.id}`),
@@ -163,38 +192,84 @@ const requestRender = () => {
   });
 };
 
-const currentPoly = () => carve(S.planes);
+const currentShape = (): Shape => S.shapes[S.shapes.length - 1]!;
 
-/** The keep-plane for the staged line (auto keeps the bigger piece). */
-const stagedPlane = (): { plane: Plane; valid: boolean } | null => {
-  if (!S.staged) return null;
-  const pl = planeFromLine(S.staged.a, S.staged.b);
-  if (!pl) return null;
-  const poly = currentPoly();
-  const keepA = area(clip(poly, pl));
-  const keepB = area(clip(poly, flipPlane(pl)));
-  let plane = keepA >= keepB ? pl : flipPlane(pl);
-  if (S.staged.userFlip) plane = flipPlane(plane);
-  const valid = keepA > 1e-4 && keepB > 1e-4;
-  return { plane, valid };
+const setCuts = (cuts: Cut[]) => {
+  S.cuts = [...cuts];
+  S.shapes = [blockShape()];
+  for (const c of S.cuts) S.shapes.push(applyCut(currentShape(), c));
+};
+
+const lineStroke = (a: Vec, b: Vec): Vec[] => [a, b];
+
+/** Re-split the current shape along the staged stroke and pick default pieces. */
+const restage = () => {
+  const st = S.staged;
+  if (!st) return;
+  if (st.tool === 'line') st.stroke = lineStroke(st.a, st.b);
+  const len = Math.hypot(st.b.x - st.a.x, st.b.y - st.a.y);
+  st.pieces = st.stroke.length >= 2 && len > 1e-3 ? meaningfulPieces(splitShape(currentShape(), st.stroke)) : [];
+  let big = 0;
+  st.pieces.forEach((p, i) => {
+    if (polygonArea(p) > polygonArea(st.pieces[big]!)) big = i;
+  });
+  st.keep = st.pieces.map((_, i) => (i === big) !== st.flipped);
+};
+
+const stagedValid = () => {
+  const st = S.staged;
+  if (!st || st.pieces.length < 2) return false;
+  const kept = st.keep.filter(Boolean).length;
+  return kept > 0 && kept < st.pieces.length;
+};
+
+let doomedCache: { st: Staged | null; keep: string; pieces: Polygon[]; shape: Shape | null } = {
+  st: null,
+  keep: '',
+  pieces: [],
+  shape: null,
+};
+/** The part the staged cut would remove (cached so the mask isn't rebuilt needlessly). */
+const doomedShape = (): Shape | null => {
+  const st = S.staged;
+  if (!st || !stagedValid()) return null;
+  const key = st.keep.join();
+  if (doomedCache.st === st && doomedCache.pieces === st.pieces && doomedCache.keep === key)
+    return doomedCache.shape;
+  const shape = st.pieces.filter((_, i) => !st.keep[i]);
+  doomedCache = { st, keep: key, pieces: st.pieces, shape };
+  return shape;
 };
 
 const render = () => {
-  const sp = stagedPlane();
   renderer.draw(
     {
-      planes: S.planes,
-      preview: sp?.valid ? sp.plane : null,
+      shape: currentShape(),
+      doomed: doomedShape(),
       fall: S.fall,
       material: S.material,
       seed: S.seed,
     },
     view
   );
-  drawOverlay(sp);
+  drawOverlay();
 };
 
-const drawOverlay = (sp: ReturnType<typeof stagedPlane>) => {
+const screenMap = (x: number, y: number): [number, number] => {
+  const p = view.toScreen({ x, y });
+  return [p.x, p.y];
+};
+
+const strokePath = (ctx: CanvasRenderingContext2D, pts: readonly Vec[]) => {
+  ctx.beginPath();
+  pts.forEach((v, i) => {
+    const p = view.toScreen(v);
+    if (i) ctx.lineTo(p.x, p.y);
+    else ctx.moveTo(p.x, p.y);
+  });
+};
+
+const drawOverlay = () => {
   const ctx = uiCanvas.getContext('2d')!;
   ctx.setTransform(size.dpr, 0, 0, size.dpr, 0, 0);
   ctx.clearRect(0, 0, size.w, size.h);
@@ -211,55 +286,55 @@ const drawOverlay = (sp: ReturnType<typeof stagedPlane>) => {
     ctx.globalAlpha = 1;
   }
 
-  if (!S.staged) return;
-  const A = view.toScreen(S.staged.a);
-  const B = view.toScreen(S.staged.b);
-  const dx = B.x - A.x;
-  const dy = B.y - A.y;
-  const len = Math.hypot(dx, dy) || 1;
-  const ux = dx / len;
-  const uy = dy / len;
-  const far = Math.hypot(size.w, size.h);
-  const valid = sp?.valid ?? false;
-  const lineCol = valid ? 'rgba(255,255,255,0.95)' : 'rgba(255,120,100,0.95)';
+  // live freehand stroke while drawing
+  if (S.drag?.kind === 'free') {
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+    ctx.shadowColor = 'rgba(0,0,0,0.6)';
+    ctx.shadowBlur = 4;
+    strokePath(ctx, S.drag.path);
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
 
-  // infinite guide
+  const st = S.staged;
+  if (!st) return;
+  const valid = stagedValid();
+  const lineCol = valid ? 'rgba(255,255,255,0.95)' : 'rgba(255,120,100,0.95)';
+  const full = extendStroke(st.stroke);
+
+  // faint guide along the whole (extended) cut
   ctx.save();
   ctx.setLineDash([6, 6]);
   ctx.lineWidth = 1.25;
   ctx.strokeStyle = valid ? 'rgba(255,255,255,0.45)' : 'rgba(255,120,100,0.6)';
-  ctx.beginPath();
-  ctx.moveTo(A.x - ux * far, A.y - uy * far);
-  ctx.lineTo(A.x + ux * far, A.y + uy * far);
+  strokePath(ctx, full);
   ctx.stroke();
   ctx.restore();
 
   // solid blade where it crosses the block
-  const poly = currentPoly();
-  if (poly.length) {
+  const shape = currentShape();
+  if (shape.length) {
     ctx.save();
-    ctx.beginPath();
-    poly.forEach((v, i) => {
-      const s = view.toScreen(v);
-      if (i) ctx.lineTo(s.x, s.y);
-      else ctx.moveTo(s.x, s.y);
-    });
-    ctx.closePath();
-    ctx.clip();
+    traceShape(ctx, shape, screenMap);
+    ctx.clip('evenodd');
     ctx.lineWidth = 2.5;
+    ctx.lineJoin = 'round';
     ctx.strokeStyle = lineCol;
     ctx.shadowColor = 'rgba(0,0,0,0.6)';
     ctx.shadowBlur = 4;
-    ctx.beginPath();
-    ctx.moveTo(A.x - ux * far, A.y - uy * far);
-    ctx.lineTo(A.x + ux * far, A.y + uy * far);
+    strokePath(ctx, full);
     ctx.stroke();
     ctx.restore();
   }
 
-  // handles
-  if (S.drag?.kind !== 'draw') {
-    for (const H of [A, B]) {
+  // handles (straight cuts only)
+  if (st.tool === 'line' && S.drag?.kind !== 'draw') {
+    for (const H of [view.toScreen(st.a), view.toScreen(st.b)]) {
       ctx.beginPath();
       ctx.arc(H.x, H.y, 11, 0, Math.PI * 2);
       ctx.fillStyle = 'rgba(0,0,0,0.45)';
@@ -297,7 +372,7 @@ const layout = () => {
 const drawTargetWall = () => {
   if (S.mode === 'create') {
     // Live preview of the shadow solvers will be shown.
-    drawWall(wallCanvas, { target: currentPoly(), twist: S.twist, ghostBlock: true });
+    drawWall(wallCanvas, { target: currentShape(), twist: S.twist, ghostBlock: true });
     return;
   }
   drawWall(wallCanvas, {
@@ -305,7 +380,7 @@ const drawTargetWall = () => {
     twist: S.twist,
     ghostBlock: S.ghost,
     compare: S.locked,
-    carved: S.locked ? currentPoly() : null,
+    carved: S.locked ? currentShape() : null,
   });
 };
 
@@ -321,8 +396,15 @@ const goalHtml = () => {
   return `Carve the block so its <b>shadow</b> matches.<br><span class="tw">${d} · ${twistLabel(S.twist)}</span>`;
 };
 
+const syncTools = () => {
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#toolSeg button'))
+    b.setAttribute('aria-checked', String(b.dataset.tool === S.tool));
+  $('toolSeg').classList.toggle('hidden', S.locked);
+};
+
 const updateHud = () => {
-  const used = S.planes.length;
+  syncTools();
+  const used = S.cuts.length;
   const left = MAX_CUTS - used;
   const pips = $('pips');
   pips.replaceChildren();
@@ -330,11 +412,11 @@ const updateHud = () => {
   pips.append(el('span', 'label', `${left} cut${left === 1 ? '' : 's'} left`));
 
   const staged = !!S.staged;
-  const sp = stagedPlane();
+  const valid = stagedValid();
   stagedBar.classList.toggle('hidden', !staged);
   $('tools').classList.toggle('hidden', staged);
   submitBtn.classList.toggle('hidden', staged);
-  confirmBtn.disabled = !sp?.valid;
+  confirmBtn.disabled = !valid;
 
   undoBtn.disabled = S.locked || used === 0 || S.animating;
   resetBtn.disabled = S.locked || used === 0 || S.animating;
@@ -351,21 +433,29 @@ const updateHud = () => {
     submitBtn.disabled = isOwnChallenge();
     submitBtn.textContent = isOwnChallenge() ? 'Your challenge' : 'View results';
   } else {
+    // Finished early? One tap submits with the remaining cuts unused.
     submitBtn.disabled = used === 0 || S.animating;
-    submitBtn.textContent = armed
-      ? `Submit with ${left} unused?`
-      : S.mode === 'practice'
+    submitBtn.textContent =
+      S.mode === 'practice'
         ? 'Score it'
-        : 'Submit carving';
+        : left > 0 && used > 0
+          ? `Submit early · ${left} unused`
+          : 'Submit carving';
   }
 
   let h = '';
   if (S.locked) h = '';
-  else if (staged && sp && !sp.valid) h = 'That line misses the block';
+  else if (staged && !valid)
+    h = S.staged!.pieces.length < 2 ? `That ${S.staged!.tool === 'free' ? 'stroke' : 'line'} misses the block` : 'Keep at least one piece';
   else if (staged) h = 'Tap a piece to choose what falls';
   else if (left === 0) h = S.mode === 'create' ? 'Done? Post it!' : 'Out of cuts. Submit, or undo to rethink';
   else if (used === 0)
-    h = S.mode === 'create' ? 'Carve any shape. Others will try to match it' : 'Drag across the block to cut';
+    h =
+      S.mode === 'create'
+        ? 'Carve any shape. Others will try to match it'
+        : S.tool === 'free'
+          ? 'Draw any curve across the block'
+          : 'Drag across the block to cut';
   hint.textContent = h;
   hint.style.opacity = h && S.drag?.kind !== 'draw' ? '1' : '0';
 
@@ -423,10 +513,10 @@ const setPuzzle = (mode: Mode, seed?: number) => {
     S.ghost = p.ghost;
     const mine = S.init?.mine;
     if (isOwnChallenge()) {
-      S.planes = [...S.challenge!.planes];
+      setCuts(S.challenge!.cuts);
       S.locked = true;
     } else {
-      S.planes = mine ? [...mine.planes] : [];
+      setCuts(mine ? mine.cuts : []);
       S.locked = !!mine;
     }
     $('dayLabel').textContent = S.challenge
@@ -442,7 +532,7 @@ const setPuzzle = (mode: Mode, seed?: number) => {
     S.target = p.target;
     S.twist = p.twist;
     S.ghost = true;
-    S.planes = [];
+    setCuts([]);
     S.locked = false;
     $('dayLabel').textContent = 'Practice';
   } else {
@@ -451,7 +541,7 @@ const setPuzzle = (mode: Mode, seed?: number) => {
     S.target = [];
     S.twist = createTwist();
     S.ghost = true;
-    S.planes = [];
+    setCuts([]);
     S.locked = false;
     $('dayLabel').textContent = 'New challenge';
     syncCreateOpts();
@@ -484,17 +574,29 @@ const snapAngle = (a: Vec, b: Vec): Vec => {
   return { x: a.x + Math.cos(s) * len, y: a.y + Math.sin(s) * len };
 };
 
+const newStaged = (tool: Tool, a: Vec, b: Vec, stroke: Vec[]): Staged => ({
+  tool,
+  a,
+  b,
+  stroke,
+  pieces: [],
+  keep: [],
+  flipped: false,
+});
+
 stage.addEventListener('pointerdown', (e) => {
+  // The tool toggle lives on the stage; let its buttons get their clicks.
+  if (e.target instanceof Element && e.target.closest('#toolSeg')) return;
   if (S.locked || S.animating || S.drag) return;
   if (e.pointerType === 'mouse' && e.button !== 0) return;
-  if (S.planes.length >= MAX_CUTS) {
+  if (S.cuts.length >= MAX_CUTS) {
     flashHint(S.mode === 'create' ? 'That’s 5 cuts. Post it, or undo' : 'Out of cuts. Submit, or undo to rethink');
     return;
   }
   stage.setPointerCapture(e.pointerId);
   const p = local(e);
   const w = view.toWorld(p.x, p.y);
-  if (S.staged) {
+  if (S.staged?.tool === 'line') {
     const hitR = e.pointerType === 'mouse' ? 16 : 30;
     for (const which of ['a', 'b'] as const) {
       const h = view.toScreen(S.staged[which]);
@@ -520,30 +622,69 @@ stage.addEventListener('pointermove', (e) => {
   const w = view.toWorld(p.x, p.y);
   if (d.kind === 'press') {
     if (Math.hypot(p.x - d.sx, p.y - d.sy) < 8) return;
-    S.drag = { kind: 'draw', id: d.id, start: d.start };
-    S.staged = { a: d.start, b: w, userFlip: false };
+    S.staged = null;
+    if (S.tool === 'free') {
+      S.drag = { kind: 'free', id: d.id, path: [d.start, w] };
+    } else {
+      S.drag = { kind: 'draw', id: d.id, start: d.start };
+      S.staged = newStaged('line', d.start, w, []);
+      restage();
+    }
+  } else if (d.kind === 'free') {
+    const last = d.path[d.path.length - 1]!;
+    if (Math.hypot(w.x - last.x, w.y - last.y) > 0.006) d.path.push(w);
   } else if (d.kind === 'draw' && S.staged) {
     S.staged.b = e.shiftKey ? snapAngle(S.staged.a, w) : w;
+    restage();
   } else if (d.kind === 'handle' && S.staged) {
     const np = { x: w.x + d.off.x, y: w.y + d.off.y };
     const other = d.which === 'a' ? S.staged.b : S.staged.a;
     S.staged[d.which] = e.shiftKey ? snapAngle(other, np) : np;
+    restage();
   }
   updateHud();
   requestRender();
 });
+
+/** Simplify a freehand path until it fits the stroke point budget. */
+const fitStroke = (path: Vec[]): Vec[] => {
+  let tol = 0.003;
+  let out = simplify(path, tol);
+  while (out.length > MAX_STROKE_POINTS) {
+    tol *= 1.5;
+    out = simplify(path, tol);
+  }
+  return out;
+};
 
 const endDrag = (e: PointerEvent) => {
   const d = S.drag;
   if (!d || d.id !== e.pointerId) return;
   S.drag = null;
   if (d.kind === 'press' && S.staged) {
-    // Tap: choose which side falls (the tapped piece is removed).
-    const sp = stagedPlane();
-    if (sp?.valid) {
-      const side = sp.plane.nx * d.start.x + sp.plane.ny * d.start.y - sp.plane.d;
-      if (side <= 0) S.staged.userFlip = !S.staged.userFlip;
+    // Tap: the tapped piece falls (or is spared, if it was already falling).
+    const st = S.staged;
+    const i = st.pieces.findIndex((pc) => inPolygon(pc, d.start.x, d.start.y));
+    if (i >= 0 && st.pieces.length >= 2) {
+      const next = [...st.keep];
+      next[i] = !next[i];
+      const kept = next.filter(Boolean).length;
+      if (kept === 0) flashHint('Keep at least one piece');
+      else if (kept === next.length) {
+        // tapping the last falling piece: swap which side falls instead
+        st.keep = st.keep.map((k) => !k);
+        st.flipped = !st.flipped;
+      } else st.keep = next;
       buzz(8);
+    }
+  } else if (d.kind === 'free') {
+    let length = 0;
+    for (let i = 1; i < d.path.length; i++)
+      length += Math.hypot(d.path[i]!.x - d.path[i - 1]!.x, d.path[i]!.y - d.path[i - 1]!.y);
+    if (length > 0.05) {
+      const stroke = fitStroke(d.path);
+      S.staged = newStaged('free', stroke[0]!, stroke[stroke.length - 1]!, stroke);
+      restage();
     }
   } else if (d.kind === 'draw' && S.staged) {
     const A = view.toScreen(S.staged.a);
@@ -578,31 +719,46 @@ const flashHint = (text: string) => {
 // ------------------------------------------------------------------ actions
 
 const confirmCut = () => {
-  const sp = stagedPlane();
-  if (!sp?.valid || S.animating || S.locked) return;
-  const before = currentPoly();
-  const removed = clip(before, flipPlane(sp.plane));
-  const kept = clip(before, sp.plane);
-  S.planes.push(sp.plane);
+  const st = S.staged;
+  if (!st || !stagedValid() || S.animating || S.locked) return;
+  const before = currentShape();
+  const kept = st.pieces.filter((_, i) => st.keep[i]);
+  const removed = st.pieces.filter((_, i) => !st.keep[i]);
+  const cut: Cut = { pts: toFlat(st.stroke), keep: toFlat(kept.map(interiorPoint)) };
+  // Re-derive through the same code path the server uses, so what you see is what's scored.
+  const next = applyCut(before, cut);
+  S.cuts.push(cut);
+  S.shapes.push(next);
   S.staged = null;
   buzz(18);
 
-  // chips along the cut edge
-  const edge = kept.filter(
-    (v) => Math.abs(sp.plane.nx * v.x + sp.plane.ny * v.y - sp.plane.d) < 1e-6
-  );
-  const [e0, e1] =
-    edge.length >= 2
-      ? [edge[0]!, edge[edge.length - 1]!]
-      : [centroid(removed), centroid(removed)];
-  if (!reducedMotion) {
+  // chips along the stroke where it crossed the block
+  const full = extendStroke(st.stroke);
+  const along: Vec[] = [];
+  for (let i = 0; i + 1 < full.length; i++) {
+    const a = full[i]!;
+    const b = full[i + 1]!;
+    const n = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 0.01));
+    for (let k = 0; k < n; k++) {
+      const q = { x: a.x + ((b.x - a.x) * k) / n, y: a.y + ((b.y - a.y) * k) / n };
+      if (inShape(before, q.x, q.y)) along.push(q);
+    }
+  }
+  const keptC = shapeCentroid(kept);
+  const remC = shapeCentroid(removed);
+  let dx = remC.x - keptC.x;
+  let dy = remC.y - keptC.y;
+  const dl = Math.hypot(dx, dy) || 1;
+  dx /= dl;
+  dy /= dl;
+  if (!reducedMotion && along.length) {
     for (let i = 0; i < 26; i++) {
-      const t = Math.random();
+      const q = along[Math.floor(Math.random() * along.length)]!;
       S.chips.push({
-        x: e0.x + (e1.x - e0.x) * t,
-        y: e0.y + (e1.y - e0.y) * t,
-        vx: sp.plane.nx * (0.2 + Math.random() * 0.6) + (Math.random() - 0.5) * 0.4,
-        vy: sp.plane.ny * (0.2 + Math.random() * 0.6) + Math.random() * 0.5,
+        x: q.x,
+        y: q.y,
+        vx: dx * (0.2 + Math.random() * 0.6) + (Math.random() - 0.5) * 0.4,
+        vy: dy * (0.2 + Math.random() * 0.6) + Math.random() * 0.5,
         r: 1.5 + Math.random() * 3,
         life: 1,
       });
@@ -613,17 +769,8 @@ const confirmCut = () => {
     finishCut();
     return;
   }
-  const pivot = centroid(removed);
-  const dir = Math.sign(sp.plane.nx) || 1;
-  const fall: Fall = {
-    plane: sp.plane,
-    before: S.planes.length - 1,
-    dx: 0,
-    dy: 0,
-    angle: 0,
-    alpha: 1,
-    pivot,
-  };
+  const dir = Math.sign(dx) || 1;
+  const fall: Fall = { shape: removed, dx: 0, dy: 0, angle: 0, alpha: 1, pivot: remC };
   S.fall = fall;
   S.animating = true;
   updateHud();
@@ -634,8 +781,8 @@ const confirmCut = () => {
     const t = Math.min(1, (now - t0) / dur);
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
-    fall.dx = sp.plane.nx * 0.22 * t;
-    fall.dy = sp.plane.ny * 0.22 * t - 1.3 * t * t;
+    fall.dx = dx * 0.22 * t;
+    fall.dy = dy * 0.22 * t - 1.3 * t * t;
     fall.angle = -dir * 0.8 * t * t;
     fall.alpha = 1 - t * t * t;
     for (const c of S.chips) {
@@ -665,8 +812,9 @@ const undo = () => {
   if (S.locked || S.animating) return;
   if (S.staged) {
     S.staged = null;
-  } else if (S.planes.length) {
-    S.planes.pop();
+  } else if (S.cuts.length) {
+    S.cuts.pop();
+    S.shapes.pop();
     if (S.mode === 'create') drawTargetWall();
   }
   updateHud();
@@ -675,7 +823,7 @@ const undo = () => {
 
 const reset = () => {
   if (S.locked || S.animating) return;
-  S.planes = [];
+  setCuts([]);
   S.staged = null;
   if (S.mode === 'create') drawTargetWall();
   updateHud();
@@ -683,13 +831,22 @@ const reset = () => {
 };
 
 const flip = () => {
-  if (!S.staged) return;
-  S.staged.userFlip = !S.staged.userFlip;
+  const st = S.staged;
+  if (!st || st.pieces.length < 2) return;
+  st.flipped = !st.flipped;
+  st.keep = st.keep.map((k) => !k);
   updateHud();
   requestRender();
 };
 
 const cancel = () => {
+  S.staged = null;
+  updateHud();
+  requestRender();
+};
+
+const setTool = (t: Tool) => {
+  S.tool = t;
   S.staged = null;
   updateHud();
   requestRender();
@@ -727,11 +884,10 @@ const submit = async () => {
     if (!isOwnChallenge()) showResults();
     return;
   }
-  if (!S.planes.length || S.animating) return;
-  if (MAX_CUTS - S.planes.length > 0 && !armed()) return;
+  if (!S.cuts.length || S.animating) return;
   S.armedSubmit = 0;
   S.staged = null;
-  const score = scorePercent(currentPoly(), S.target);
+  const score = scoreShapes(currentShape(), S.target);
 
   if (S.mode === 'practice') {
     S.locked = true;
@@ -753,7 +909,7 @@ const submit = async () => {
   submitBtn.disabled = true;
   submitBtn.textContent = 'Submitting…';
   try {
-    const res = await postSubmit(S.planes);
+    const res = await postSubmit(S.cuts);
     S.stats = res.stats;
     S.init = {
       ...S.init,
@@ -761,7 +917,7 @@ const submit = async () => {
       mine: {
         username: S.init.username,
         score: res.score,
-        planes: [...S.planes],
+        cuts: [...S.cuts],
         ts: Date.now(),
         rank: res.rank,
       },
@@ -783,7 +939,7 @@ const submit = async () => {
 
 const publish = async () => {
   if (S.publishing || S.animating) return;
-  const problem = challengeProblem(S.planes);
+  const problem = challengeProblem(S.cuts);
   if (problem) {
     flashHint(problem);
     return;
@@ -800,7 +956,7 @@ const publish = async () => {
   try {
     const tw = S.twist;
     const res = await publishChallengeReq({
-      planes: S.planes,
+      cuts: S.cuts,
       material: S.material,
       rot: tw.rot,
       mirror: tw.mirror,
@@ -839,8 +995,8 @@ const showPublished = (url: string) => {
   });
   row.append(open, again);
   sheet.append(row);
-  const poly = currentPoly();
-  requestAnimationFrame(() => drawWall(c, { target: poly, twist: S.twist, ghostBlock: true }));
+  const shape = currentShape();
+  requestAnimationFrame(() => drawWall(c, { target: shape, twist: S.twist, ghostBlock: true }));
 };
 
 const pickTwist = (kind: TwistKind) => {
@@ -890,7 +1046,7 @@ const showResults = (local?: { score: number; guest?: boolean }) => {
   if (local?.guest) rankText = 'Log in to put this on the leaderboard.';
   else if (S.mode === 'practice') rankText = 'Practice block · not ranked';
   else if (mine)
-    rankText = `Rank #${mine.rank} of ${S.init?.participants ?? 1}${isChallengePost() ? ' solvers' : ''} · ${S.planes.length}/${MAX_CUTS} cuts`;
+    rankText = `Rank #${mine.rank} of ${S.init?.participants ?? 1}${isChallengePost() ? ' solvers' : ''} · ${S.cuts.length}/${MAX_CUTS} cuts`;
   txt.append(el('div', 'rankline', rankText));
   top.append(wall, txt);
   sheet.append(top);
@@ -971,7 +1127,7 @@ const showResults = (local?: { score: number; guest?: boolean }) => {
     );
   }
 
-  const carved = currentPoly();
+  const carved = currentShape();
   requestAnimationFrame(() =>
     drawWall(c, { target: S.target, twist: S.twist, carved, compare: true })
   );
@@ -984,7 +1140,7 @@ const share = async (score: number) => {
   const head = S.challenge
     ? `CARVE challenge by u/${S.challenge.creator}`
     : `CARVE #${dayNumber(S.day)} · ${cap(S.material)}`;
-  const text = `${head} · ${twistLabel(S.twist)}\n🗿 ${score}% match · ${S.planes.length}/${MAX_CUTS} cuts\n${bar}`;
+  const text = `${head} · ${twistLabel(S.twist)}\n🗿 ${score}% match · ${S.cuts.length}/${MAX_CUTS} cuts\n${bar}`;
   try {
     await navigator.clipboard.writeText(text);
     toast('Result copied. Paste it in the comments!');
@@ -1054,7 +1210,7 @@ const renderGallery = (b: BoardResponse) => {
     g.append(el('div', 'empty', ch ? 'Nobody has matched it yet. Be the first!' : 'No carvings yet. Be the first sculptor today!'));
   } else {
     const grid = el('div', 'grid');
-    const todo: [HTMLCanvasElement, Poly][] = [];
+    const todo: [HTMLCanvasElement, Shape][] = [];
     for (const entry of b.top) {
       const card = el('div', `card${entry.username === S.init?.username ? ' me' : ''}`);
       const c = el('canvas');
@@ -1065,7 +1221,7 @@ const renderGallery = (b: BoardResponse) => {
       capEl.append(el('span', 'who', `u/${entry.username}`), el('span', 'pct', `${entry.score}%`));
       card.append(capEl);
       grid.append(card);
-      todo.push([c, played ? carve(entry.planes) : []]);
+      todo.push([c, played ? carveCuts(entry.cuts) : []]);
     }
     g.append(grid);
     requestAnimationFrame(() => {
@@ -1131,6 +1287,9 @@ undoBtn.addEventListener('click', undo);
 resetBtn.addEventListener('click', reset);
 $('flip').addEventListener('click', flip);
 $('cancel').addEventListener('click', cancel);
+for (const b of document.querySelectorAll<HTMLButtonElement>('#toolSeg button')) {
+  b.addEventListener('click', () => setTool(b.dataset.tool as Tool));
+}
 confirmBtn.addEventListener('click', confirmCut);
 submitBtn.addEventListener('click', () => void submit());
 for (const b of document.querySelectorAll<HTMLButtonElement>('#matSeg button')) {
@@ -1158,6 +1317,8 @@ window.addEventListener('keydown', (e) => {
     confirmCut();
   } else if (e.key === 'Escape') cancel();
   else if (e.key.toLowerCase() === 'f') flip();
+  else if (e.key.toLowerCase() === 'l') setTool('line');
+  else if (e.key.toLowerCase() === 'd') setTool('free');
   else if (e.key.toLowerCase() === 'r' && !e.ctrlKey && !e.metaKey) reset();
 });
 

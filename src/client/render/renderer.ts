@@ -1,17 +1,9 @@
-import {
-  carve,
-  clip,
-  flipPlane,
-  type Material,
-  type Plane,
-  type Poly,
-  type Vec,
-} from '../../shared/geometry';
+import type { Material, Shape, Vec } from '../../shared/geometry';
 import { FRAG, VERT } from './shader';
 
 export type Fall = {
-  plane: Plane; // keep-plane of the cut
-  before: number; // number of planes before this cut
+  /** the removed piece(s), in their original position */
+  shape: Shape;
   dx: number;
   dy: number;
   angle: number;
@@ -20,8 +12,9 @@ export type Fall = {
 };
 
 export type Scene = {
-  planes: Plane[];
-  preview: Plane | null;
+  shape: Shape;
+  /** part of the shape that the staged cut would remove */
+  doomed: Shape | null;
   fall: Fall | null;
   material: Material;
   seed: number;
@@ -49,21 +42,26 @@ export class View {
   }
 }
 
-// Unit normal perpendicular to the extrusion vector (must match shader M).
-const M = { x: 0.59137, y: 0.80641 };
-const support = (poly: Poly): [number, number] => {
-  if (!poly.length) return [-10, -10];
-  let a = -Infinity;
-  let b = -Infinity;
-  for (const v of poly) {
-    const d = M.x * v.x + M.y * v.y;
-    a = Math.max(a, d);
-    b = Math.max(b, -d);
-  }
-  return [a, b];
-};
-
 const MAT_INDEX: Record<Material, number> = { marble: 0, wood: 1, ice: 2 };
+
+/** Bounds of a shape grown by the extrusion and bevel, for the shader's early-out. */
+const shapeBox = (s: Shape | null): [number, number, number, number] => {
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const p of s ?? []) {
+    for (const [x, y] of p[0] ?? []) {
+      x0 = Math.min(x0, x);
+      y0 = Math.min(y0, y);
+      x1 = Math.max(x1, x);
+      y1 = Math.max(y1, y);
+    }
+  }
+  if (x0 > x1) return [0, 0, 0, 0];
+  const m = 0.03;
+  return [x0 - m, y0 - 0.055 - m, x1 + 0.075 + m, y1 + m];
+};
 
 export interface BlockRenderer {
   resize(w: number, h: number, dpr: number): void;
@@ -71,10 +69,81 @@ export interface BlockRenderer {
   dispose(): void;
 }
 
+/** Trace a (multi)polygon with holes as one path; fill with 'evenodd'. */
+export const traceShape = (
+  ctx: CanvasRenderingContext2D,
+  s: Shape,
+  map: (x: number, y: number) => [number, number]
+) => {
+  ctx.beginPath();
+  for (const poly of s) {
+    for (const ring of poly) {
+      ring.forEach(([x, y], i) => {
+        const [sx, sy] = map(x, y);
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      });
+      ctx.closePath();
+    }
+  }
+};
+
+// Mask covers the block plus a margin for bevel taps.
+const RECT = { x: -0.6, y: -0.72, w: 1.2, h: 1.44 };
+
+/** CPU-side rasteriser for the shader's shape mask (R shape, G falling, B doomed). */
+class Mask {
+  readonly canvas = document.createElement('canvas');
+  private ctx = this.canvas.getContext('2d', { alpha: false })!;
+  private key: unknown[] = [];
+  ppw = 0;
+
+  setResolution(ppw: number) {
+    // Cap the long side so uploads stay cheap on phones.
+    const p = Math.max(120, Math.min(ppw, 1100 / RECT.h));
+    if (Math.abs(p - this.ppw) < 1) return;
+    this.ppw = p;
+    this.canvas.width = Math.round(RECT.w * p);
+    this.canvas.height = Math.round(RECT.h * p);
+    this.key = [];
+  }
+
+  /** Redraws only when one of the shapes changed. Returns true if it did. */
+  update(shape: Shape, fall: Shape | null, doomed: Shape | null): boolean {
+    const key = [shape, fall, doomed];
+    if (this.key.length && key.every((k, i) => k === this.key[i])) return false;
+    this.key = key;
+    const { ctx, canvas } = this;
+    const sx = canvas.width / RECT.w;
+    const sy = canvas.height / RECT.h;
+    const map = (x: number, y: number): [number, number] => [
+      (x - RECT.x) * sx,
+      (RECT.y + RECT.h - y) * sy,
+    ];
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.globalCompositeOperation = 'lighter';
+    for (const [s, color] of [
+      [shape, '#f00'],
+      [fall, '#0f0'],
+      [doomed, '#00f'],
+    ] as const) {
+      if (!s || !s.length) continue;
+      traceShape(ctx, s, map);
+      ctx.fillStyle = color;
+      ctx.fill('evenodd');
+    }
+    return true;
+  }
+}
+
 export class GLRenderer implements BlockRenderer {
   private gl: WebGLRenderingContext;
   private u: Record<string, WebGLUniformLocation | null> = {};
   private dpr = 1;
+  private tex: WebGLTexture;
+  private mask = new Mask();
 
   static create(canvas: HTMLCanvasElement): GLRenderer | null {
     try {
@@ -101,8 +170,7 @@ export class GLRenderer implements BlockRenderer {
       gl.shaderSource(sh, src);
       gl.compileShader(sh);
       if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-        const log = gl.getShaderInfoLog(sh);
-        throw new Error(`shader: ${log}`);
+        throw new Error(`shader: ${gl.getShaderInfoLog(sh)}`);
       }
       return sh;
     };
@@ -118,27 +186,17 @@ export class GLRenderer implements BlockRenderer {
     const loc = gl.getAttribLocation(prog, 'a_pos');
     gl.enableVertexAttribArray(loc);
     gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-    for (const name of [
-      'u_view',
-      'u_wc',
-      'u_planes',
-      'u_n',
-      'u_fallPlane',
-      'u_fallN',
-      'u_fallX',
-      'u_pivot',
-      'u_prev',
-      'u_mat',
-      'u_seed',
-      'u_sup',
-      'u_supF',
-    ]) {
+    for (const name of ['u_view', 'u_wc', 'u_mask', 'u_rect', 'u_fallX', 'u_pivot', 'u_mat', 'u_seed', 'u_box', 'u_boxF']) {
       this.u[name] = gl.getUniformLocation(prog, name);
     }
-  }
-
-  get lost() {
-    return this.gl.isContextLost();
+    this.tex = gl.createTexture()!;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.uniform1i(this.u.u_mask!, 0);
   }
 
   resize(w: number, h: number, dpr: number) {
@@ -154,27 +212,23 @@ export class GLRenderer implements BlockRenderer {
     if (gl.isContextLost()) return;
     const c = gl.canvas as HTMLCanvasElement;
     const u = this.u;
+    const f = scene.fall;
+
+    this.mask.setResolution(view.s * this.dpr);
+    if (this.mask.update(scene.shape, f?.shape ?? null, scene.doomed)) {
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, this.mask.canvas);
+    }
+
     gl.uniform3f(u.u_view!, view.cx * this.dpr, c.height - view.cy * this.dpr, view.s * this.dpr);
     gl.uniform2f(u.u_wc!, View.WC.x, View.WC.y);
-    const arr = new Float32Array(20);
-    scene.planes.slice(0, 5).forEach((p, i) => arr.set([p.nx, p.ny, p.d, 0], i * 4));
-    gl.uniform4fv(u.u_planes!, arr);
-    gl.uniform1f(u.u_n!, Math.min(5, scene.planes.length));
-    const pv = scene.preview;
-    gl.uniform4f(u.u_prev!, pv?.nx ?? 0, pv?.ny ?? 0, pv?.d ?? 0, pv ? 1 : 0);
-    const f = scene.fall;
-    gl.uniform4f(u.u_fallPlane!, f?.plane.nx ?? 0, f?.plane.ny ?? 0, f?.plane.d ?? 0, f ? 1 : 0);
-    gl.uniform1f(u.u_fallN!, f?.before ?? 0);
-    gl.uniform4f(u.u_fallX!, f?.dx ?? 0, f?.dy ?? 0, f?.angle ?? 0, f?.alpha ?? 0);
+    gl.uniform4f(u.u_rect!, RECT.x, RECT.y, RECT.w, RECT.h);
+    gl.uniform4f(u.u_fallX!, f?.dx ?? 0, f?.dy ?? 0, f?.angle ?? 0, f ? f.alpha : 0);
     gl.uniform2f(u.u_pivot!, f?.pivot.x ?? 0, f?.pivot.y ?? 0);
     gl.uniform1f(u.u_mat!, MAT_INDEX[scene.material]);
     gl.uniform1f(u.u_seed!, (scene.seed % 1000) / 37);
-    const sm = support(carve(scene.planes.slice(0, 5)));
-    gl.uniform2f(u.u_sup!, sm[0], sm[1]);
-    const sf = f
-      ? support(clip(carve(scene.planes.slice(0, f.before)), flipPlane(f.plane)))
-      : [0, 0];
-    gl.uniform2f(u.u_supF!, sf[0]!, sf[1]!);
+    gl.uniform4f(u.u_box!, ...shapeBox(scene.shape));
+    gl.uniform4f(u.u_boxF!, ...shapeBox(f?.shape ?? null));
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -195,29 +249,6 @@ export const MAT_COLORS: Record<Material, { top: string; side: string; accent: s
 
 const EXT = { x: 0.075, y: -0.055 };
 
-const hull = (pts: Vec[]): Vec[] => {
-  const p = [...pts].sort((a, b) => a.x - b.x || a.y - b.y);
-  if (p.length < 3) return p;
-  const cross = (o: Vec, a: Vec, b: Vec) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
-  const lower: Vec[] = [];
-  for (const q of p) {
-    while (lower.length >= 2 && cross(lower[lower.length - 2]!, lower[lower.length - 1]!, q) <= 0)
-      lower.pop();
-    lower.push(q);
-  }
-  const upper: Vec[] = [];
-  for (let i = p.length - 1; i >= 0; i--) {
-    const q = p[i]!;
-    while (upper.length >= 2 && cross(upper[upper.length - 2]!, upper[upper.length - 1]!, q) <= 0)
-      upper.pop();
-    upper.push(q);
-  }
-  return lower.slice(0, -1).concat(upper.slice(0, -1));
-};
-
-export const extruded = (poly: Poly): Poly =>
-  hull([...poly, ...poly.map((v) => ({ x: v.x + EXT.x, y: v.y + EXT.y }))]);
-
 export class CanvasRenderer implements BlockRenderer {
   private ctx: CanvasRenderingContext2D;
   private dpr = 1;
@@ -230,62 +261,60 @@ export class CanvasRenderer implements BlockRenderer {
     c.width = Math.max(1, Math.round(w * dpr));
     c.height = Math.max(1, Math.round(h * dpr));
   }
-  private path(poly: Poly, view: View, off: Vec = { x: 0, y: 0 }) {
-    const ctx = this.ctx;
-    ctx.beginPath();
-    poly.forEach((v, i) => {
-      const s = view.toScreen({ x: v.x + off.x, y: v.y + off.y });
-      if (i === 0) ctx.moveTo(s.x, s.y);
-      else ctx.lineTo(s.x, s.y);
-    });
-    ctx.closePath();
-  }
-  private drawPoly(poly: Poly, view: View, mat: Material, preview: Plane | null, alpha = 1) {
-    if (poly.length < 3) return;
+  private solid(s: Shape, view: View, mat: Material, doomed: Shape | null) {
+    if (!s.length) return;
     const ctx = this.ctx;
     const col = MAT_COLORS[mat];
-    ctx.globalAlpha = alpha;
-    this.path(extruded(poly), view);
-    ctx.fillStyle = col.side;
-    ctx.fill();
-    this.path(poly, view);
+    // extrusion: stack translated copies along EXT
+    for (let i = 8; i >= 1; i--) {
+      const t = i / 8;
+      traceShape(ctx, s, (x, y) => {
+        const p = view.toScreen({ x: x + EXT.x * t, y: y + EXT.y * t });
+        return [p.x, p.y];
+      });
+      ctx.fillStyle = col.side;
+      ctx.fill('evenodd');
+    }
+    const map = (x: number, y: number): [number, number] => {
+      const p = view.toScreen({ x, y });
+      return [p.x, p.y];
+    };
+    traceShape(ctx, s, map);
     ctx.fillStyle = col.top;
-    ctx.fill();
+    ctx.fill('evenodd');
     ctx.strokeStyle = 'rgba(255,255,255,0.5)';
     ctx.lineWidth = 1.5;
     ctx.stroke();
-    if (preview) {
-      const doomed = clip(poly, flipPlane(preview));
-      if (doomed.length) {
-        this.path(extruded(doomed), view);
-        ctx.fillStyle = 'rgba(255,80,60,0.45)';
-        ctx.fill();
-      }
+    if (doomed?.length) {
+      traceShape(ctx, doomed, map);
+      ctx.fillStyle = 'rgba(255,80,60,0.45)';
+      ctx.fill('evenodd');
     }
-    ctx.globalAlpha = 1;
   }
   draw(scene: Scene, view: View) {
     const ctx = this.ctx;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
-    const poly = carve(scene.planes);
-    if (poly.length) {
-      this.path(poly, view, { x: 0.05, y: -0.07 });
+    if (scene.shape.length) {
+      traceShape(ctx, scene.shape, (x, y) => {
+        const p = view.toScreen({ x: x + 0.05, y: y - 0.07 });
+        return [p.x, p.y];
+      });
       ctx.fillStyle = 'rgba(0,0,0,0.3)';
-      ctx.fill();
+      ctx.fill('evenodd');
     }
-    this.drawPoly(poly, view, scene.material, scene.preview);
+    this.solid(scene.shape, view, scene.material, scene.doomed);
     const f = scene.fall;
     if (f) {
-      const piece = clip(carve(scene.planes.slice(0, f.before)), flipPlane(f.plane));
-      const moved = piece.map((v) => {
-        const rx = v.x - f.pivot.x;
-        const ry = v.y - f.pivot.y;
-        const c = Math.cos(f.angle);
-        const s = Math.sin(f.angle);
-        return { x: c * rx - s * ry + f.pivot.x + f.dx, y: s * rx + c * ry + f.pivot.y + f.dy };
-      });
-      this.drawPoly(moved, view, scene.material, null, f.alpha);
+      ctx.save();
+      const piv = view.toScreen(f.pivot);
+      const off = view.toScreen({ x: f.pivot.x + f.dx, y: f.pivot.y + f.dy });
+      ctx.globalAlpha = f.alpha;
+      ctx.translate(off.x, off.y);
+      ctx.rotate(-f.angle);
+      ctx.translate(-piv.x, -piv.y);
+      this.solid(f.shape, view, scene.material, null);
+      ctx.restore();
     }
   }
   dispose() {}

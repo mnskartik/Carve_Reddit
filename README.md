@@ -6,6 +6,8 @@ A daily Reddit puzzle (Devvit Web). Every day there's one block (marble, wood or
 - **The light isn't always head-on**: the shadow on the wall can be rotated and/or mirrored relative to the block, so you have to turn the target in your head before you cut. Difficulty ramps through the week (UTC): Mon straight-on → Tue mirrored → Wed quarter-turn → Thu any angle → Fri angle + mirror → Sat/Sun "Expert", with no block outline on the wall. Scoring compares in block space, so it stays exact.
 - **Community challenges**: the **Create** tab lets anyone carve a shape, pick a material and a twist, and post it as a new challenge post. Each challenge has its own leaderboard and gallery, and creators can watch who matches them. Limit: 3 per user per day, with at least 2 real cuts and a sensible amount of the block remaining (validated on the server). Recent challenges are listed in every post's Gallery.
 - **Daily loop**: one puzzle per UTC day, generated from the date, so every player gets the same block. A scheduled job posts it at 00:01 UTC. One ranked submission per player. Undo is allowed until you submit.
+- **Two cutting tools**: **Line** (straight cut with adjustable handles) and **Free** (draw any curve). A cut can split the block into several pieces; the biggest piece is kept by default, and you tap any piece to choose what falls. You can **submit early** at any point with one tap; unused cuts don't cost anything.
+- **Free-form targets**: about half the puzzles include curved, organic edges as well as straight ones.
 - **Cutting UX**: drag a line across the block, then adjust it with the endpoint handles. Tap the piece you want to fall (or use Flip), then press Cut. Keys: Enter cuts, F flips, Esc cancels, Ctrl/Cmd+Z undoes, R resets, and Shift snaps the angle to 15°.
 - **Server-side scoring**: the client sends only the cut planes. The server rebuilds the carving and scores it, so scores can't be faked.
 - **Gallery**: the day's top 24 carvings as thumbnails. They stay hidden until you've submitted, so nobody can copy. There's also an all-time **Hall of Sculptors**.
@@ -32,7 +34,8 @@ Mod menu (subreddit ⋯): **Carve: post today's block** and **Carve: award yeste
 Installing the app also creates today's post.
 
 ## Layout
-- `src/shared/geometry.ts`: polygon clipping, IoU scoring, and the seeded daily puzzle generator (shared by client and server)
+- `src/shared/shape.ts`: general shapes and cuts (straight + freehand) built on `polygon-clipping`, with exact IoU scoring (shared by client and server)
+- `src/shared/geometry.ts`: the seeded daily puzzle generator, twists, days
 - `src/server`: Hono routes (`/api/init`, `/api/submit`, `/api/board`), Redis leaderboards and stats, the daily scheduler, flair
 - `src/client/game.ts`: game controller (input, staging, animation, results, gallery)
 - `src/client/render/`: WebGL shader + renderer, Canvas2D fallback, wall/thumbnail drawing

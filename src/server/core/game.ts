@@ -1,16 +1,16 @@
 import { context, reddit, redis } from '@devvit/web/server';
 import type { BoardEntry, Challenge, ChallengeSummary, Stats, Submission } from '../../shared/api';
 import {
-  carve,
+  carveCuts,
   dayKeyFor,
   dayNumber,
   isDayKey,
-  packPlanes,
+  packCuts,
   puzzleForDay,
-  scorePercent,
+  scoreShapes,
   twistLabel,
+  type Cut,
   type Material,
-  type Plane,
   type Twist,
 } from '../../shared/geometry';
 
@@ -38,9 +38,15 @@ export const today = () => dayKeyFor(Date.now());
 
 const dailyScope = (day: string): Scope => ({ kind: 'daily', day, key: `day:${day}` });
 
+/** Older records stored straight cuts under `planes`. */
+const withCuts = <T extends { cuts: Cut[] }>(o: T): T => ({
+  ...o,
+  cuts: o.cuts ?? (o as { planes?: Cut[] }).planes ?? [],
+});
+
 export const getChallenge = async (id: string): Promise<Challenge | null> => {
   const raw = await redis.get(k.challenge(id));
-  return raw ? (JSON.parse(raw) as Challenge) : null;
+  return raw ? withCuts(JSON.parse(raw) as Challenge) : null;
 };
 
 /** Which puzzle this post shows. */
@@ -62,7 +68,7 @@ const scopeStart = (s: Scope) =>
   s.kind === 'daily' ? Date.parse(`${s.day}T00:00:00Z`) : s.challenge.created;
 
 export const scopeTarget = (s: Scope) =>
-  s.kind === 'daily' ? puzzleForDay(s.day).target : carve(s.challenge.planes);
+  s.kind === 'daily' ? puzzleForDay(s.day).target : carveCuts(s.challenge.cuts);
 
 /** Rank key: score first, then earlier submission wins ties. */
 const rankScore = (score: number, ts: number, start: number): number => {
@@ -80,7 +86,7 @@ export const getRank = async (scope: Scope, username: string) => {
 
 export const getSubmission = async (scope: Scope, username: string) => {
   const raw = await redis.hGet(k.subs(scope.key), username);
-  return raw ? (JSON.parse(raw) as Submission) : null;
+  return raw ? withCuts(JSON.parse(raw) as Submission) : null;
 };
 
 export const getStats = async (username: string): Promise<Stats> => {
@@ -102,14 +108,14 @@ export const topScore = async (scope: Scope): Promise<number | null> => {
   return Math.floor(first.score / 10_000_000) / 10;
 };
 
-export const submit = async (scope: Scope, username: string, planes: Plane[]) => {
+export const submit = async (scope: Scope, username: string, cuts: Cut[]) => {
   const existing = await getSubmission(scope, username);
   if (existing) {
     return { submission: existing, already: true };
   }
-  const score = scorePercent(carve(planes), scopeTarget(scope));
+  const score = scoreShapes(carveCuts(cuts), scopeTarget(scope));
   const ts = Date.now();
-  const submission: Submission = { username, score, planes: packPlanes(planes), ts };
+  const submission: Submission = { username, score, cuts: packCuts(cuts), ts };
 
   // hSetNX guards against double-submits racing each other.
   const created = await redis.hSetNX(k.subs(scope.key), username, JSON.stringify(submission));
@@ -156,7 +162,7 @@ export const board = async (scope: Scope, limit = 24): Promise<BoardEntry[]> => 
   const out: BoardEntry[] = [];
   raws.forEach((raw, i) => {
     if (!raw) return;
-    const s = JSON.parse(raw) as Submission;
+    const s = withCuts(JSON.parse(raw) as Submission);
     out.push({ ...s, rank: i + 1 });
   });
   return out;
@@ -203,7 +209,7 @@ const cap = (s: string) => s[0]!.toUpperCase() + s.slice(1);
 
 export const createChallenge = async (
   creator: string,
-  planes: Plane[],
+  cuts: Cut[],
   material: Material,
   twist: Twist
 ): Promise<{ ok: true; challenge: Challenge } | { ok: false; message: string }> => {
@@ -216,21 +222,14 @@ export const createChallenge = async (
 
   const seq = await redis.incrBy(k.challengeSeq, 1);
   const id = seq.toString(36);
-  const packed = packPlanes(planes);
+  const packed = packCuts(cuts);
   const created = Date.now();
   // Everything the splash needs to render without a network call (< 2 KB).
   const post = await reddit.submitCustomPost({
     title: `Can you match u/${creator}'s carving? ${cap(material)} · ${twistLabel(twist)}`,
     entry: 'default',
-    postData: {
-      kind: 'challenge',
-      id,
-      creator,
-      material,
-      rot: twist.rot,
-      mirror: twist.mirror,
-      planes: packed,
-    },
+    // Freehand cuts can exceed the 2 KB post-data limit, so the shape comes from /api/init.
+    postData: { kind: 'challenge', id, creator, material, rot: twist.rot, mirror: twist.mirror },
     textFallback: {
       text: `A community Carve challenge by u/${creator}. Open on new Reddit or the app to play.`,
     },
@@ -238,7 +237,7 @@ export const createChallenge = async (
   const challenge: Challenge = {
     id,
     creator,
-    planes: packed,
+    cuts: packed,
     material,
     rot: twist.rot,
     mirror: twist.mirror,

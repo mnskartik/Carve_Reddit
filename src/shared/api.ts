@@ -1,4 +1,4 @@
-import type { Material, Plane } from './geometry';
+import type { Cut, Material } from './geometry';
 
 export type Stats = {
   played: number;
@@ -10,15 +10,15 @@ export type Stats = {
 export type Submission = {
   username: string;
   score: number;
-  planes: Plane[];
+  cuts: Cut[];
   ts: number;
 };
 
-/** A player-made puzzle; its target is carve(planes) seen through the twist. */
+/** A player-made puzzle; its target is carveCuts(cuts) seen through the twist. */
 export type Challenge = {
   id: string;
   creator: string;
-  planes: Plane[];
+  cuts: Cut[];
   material: Material;
   rot: number;
   mirror: boolean;
@@ -42,7 +42,7 @@ export type InitResponse = {
   topScore: number | null;
 };
 
-export type SubmitRequest = { planes: Plane[] };
+export type SubmitRequest = { cuts: Cut[] };
 
 export type SubmitResponse = {
   type: 'submit';
@@ -73,7 +73,7 @@ export type BoardResponse = {
 };
 
 export type CreateChallengeRequest = {
-  planes: Plane[];
+  cuts: Cut[];
   material: Material;
   rot: number;
   mirror: boolean;

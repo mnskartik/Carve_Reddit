@@ -51,6 +51,14 @@
             <canvas id="gl" aria-hidden="true"></canvas>
             <canvas id="ui" role="img" aria-label="Carving block. Drag to draw a cut."></canvas>
             <span class="badge hidden" id="badge"></span>
+            <div class="seg tool-seg" id="toolSeg" role="radiogroup" aria-label="Cutting tool">
+              <button data-tool="line" role="radio" title="Straight cut (L)" aria-label="Straight cut">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 20 20 4"/></svg>Line
+              </button>
+              <button data-tool="free" role="radio" title="Freehand cut (D)" aria-label="Freehand cut">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M3 17c3-6 5 4 8-2s4-8 7-4 2 6 3 5"/></svg>Free
+              </button>
+            </div>
             <span class="hint" id="hint">Drag across the block to cut</span>
           </div>
           <div class="actions">

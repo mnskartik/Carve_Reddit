@@ -5,7 +5,7 @@ import type {
   InitResponse,
   SubmitResponse,
 } from '../shared/api';
-import type { Plane } from '../shared/geometry';
+import type { Cut } from '../shared/geometry';
 
 const getJson = async <T>(url: string, init?: RequestInit): Promise<T> => {
   const res = await fetch(url, init);
@@ -22,6 +22,6 @@ const post = (body: unknown): RequestInit => ({
 
 export const fetchInit = () => getJson<InitResponse>('/api/init');
 export const fetchBoard = () => getJson<BoardResponse>('/api/board');
-export const postSubmit = (planes: Plane[]) => getJson<SubmitResponse>('/api/submit', post({ planes }));
+export const postSubmit = (cuts: Cut[]) => getJson<SubmitResponse>('/api/submit', post({ cuts }));
 export const postChallenge = (req: CreateChallengeRequest) =>
   getJson<CreateChallengeResponse>('/api/challenge', post(req));

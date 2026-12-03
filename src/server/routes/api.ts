@@ -10,10 +10,11 @@ import type {
 } from '../../shared/api';
 import {
   MATERIALS,
-  carve,
+  MAX_CUTS,
+  carveCuts,
   challengeProblem,
   dayNumber,
-  sanitizePlanes,
+  sanitizeCuts,
   sanitizeTwist,
   type Material,
 } from '../../shared/geometry';
@@ -78,8 +79,8 @@ api.post('/submit', async (c) => {
   } catch {
     return c.json(fail('Bad request'), 400);
   }
-  const planes = sanitizePlanes((body as Record<string, unknown> | null)?.planes);
-  if (!planes) return c.json(fail('Invalid carving'), 400);
+  const cuts = sanitizeCuts((body as Record<string, unknown> | null)?.cuts, MAX_CUTS);
+  if (!cuts) return c.json(fail('Invalid carving'), 400);
   try {
     const scope = await scopeForPost();
     if (scope.kind === 'daily' && scope.day > today()) {
@@ -88,7 +89,7 @@ api.post('/submit', async (c) => {
     if (scope.kind === 'challenge' && scope.challenge.creator === username) {
       return c.json(fail("You made this one! Share it and see who can match you."), 400);
     }
-    const { submission, already } = await submit(scope, username, planes);
+    const { submission, already } = await submit(scope, username, cuts);
     const [rank, count, stats] = await Promise.all([
       getRank(scope, username),
       participants(scope),
@@ -133,15 +134,15 @@ api.post('/challenge', async (c) => {
   } catch {
     return c.json(fail('Bad request'), 400);
   }
-  const planes = sanitizePlanes(body.planes);
+  const cuts = sanitizeCuts(body.cuts, MAX_CUTS);
   const twist = sanitizeTwist(body.rot, body.mirror);
   const material = MATERIALS.find((m) => m === body.material) as Material | undefined;
-  if (!planes || !twist || !material) return c.json(fail('Invalid challenge'), 400);
-  const problem = challengeProblem(planes);
+  if (!cuts || !twist || !material) return c.json(fail('Invalid challenge'), 400);
+  const problem = challengeProblem(cuts);
   if (problem) return c.json(fail(problem), 400);
-  if (carve(planes).length < 3) return c.json(fail('Invalid challenge'), 400);
+  if (!carveCuts(cuts).length) return c.json(fail('Invalid challenge'), 400);
   try {
-    const res = await createChallenge(username, planes, material, twist);
+    const res = await createChallenge(username, cuts, material, twist);
     if (!res.ok) return c.json(fail(res.message), 429);
     return c.json<CreateChallengeResponse>({
       type: 'challenge',

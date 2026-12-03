@@ -1,10 +1,23 @@
 // Pure 2D geometry + daily puzzle generation shared by client and server.
 // World space: y points up, the block is centred on the origin.
+import {
+  BLOCK_AREA,
+  applyCut,
+  blockShape,
+  meaningfulPieces,
+  polygonArea,
+  shapeArea,
+  splitShape,
+  type Cut,
+  type Shape,
+} from './shape';
+export * from './shape';
 
 export type Vec = { x: number; y: number };
 export type Poly = Vec[];
 /** Half-plane that is KEPT: nx*x + ny*y <= d. (nx, ny) is a unit vector. */
 export type Plane = { nx: number; ny: number; d: number };
+
 
 export type Material = 'marble' | 'wood' | 'ice';
 export const MATERIALS: readonly Material[] = ['marble', 'wood', 'ice'];
@@ -257,17 +270,16 @@ export const difficultyForDay = (dayKey: string, seed: number): Difficulty => {
 export const CHALLENGE_MIN_CUTS = 2;
 
 /** Why a player-made carving can't be published, or null if it's fine. */
-export const challengeProblem = (planes: readonly Plane[]): string | null => {
-  const full = area(blockPoly());
-  let p = blockPoly();
+export const challengeProblem = (cuts: readonly Cut[]): string | null => {
+  let s = blockShape();
   let real = 0;
-  for (const pl of planes) {
-    const before = area(p);
-    p = clip(p, pl);
-    if (before - area(p) > full * 0.01) real++;
+  for (const c of cuts) {
+    const before = shapeArea(s);
+    s = applyCut(s, c);
+    if (before - shapeArea(s) > BLOCK_AREA * 0.01) real++;
   }
   if (real < CHALLENGE_MIN_CUTS) return `Make at least ${CHALLENGE_MIN_CUTS} real cuts`;
-  const ratio = area(p) / full;
+  const ratio = shapeArea(s) / BLOCK_AREA;
   if (ratio < 0.12) return 'Too little left: keep more of the block';
   if (ratio > 0.92) return 'Carve a bit more so the shape is interesting';
   return null;
@@ -275,21 +287,82 @@ export const challengeProblem = (planes: readonly Plane[]): string | null => {
 
 export type Puzzle = {
   seed: number;
-  target: Poly;
+  target: Shape;
   material: Material;
   /** Number of cuts used to make the target (always ≤ MAX_CUTS). */
   par: number;
+  /** Whether some of the target's edges are curved (needs freehand cuts). */
+  curvy: boolean;
   twist: Twist;
   /** Show the uncut block's outline on the wall as a scale hint. */
   ghost: boolean;
   difficulty: string;
 };
 
+const polyShape = (p: Poly): Shape => {
+  const r = p.map((v): [number, number] => [v.x, v.y]);
+  return [[[...r, r[0]!]]];
+};
+
+/** A wavy stroke across the block, offset `off` along the normal at angle `ang`. */
+const waveStroke = (ang: number, off: number, amp: number, freq: number, phase: number): Vec[] => {
+  const nx = Math.cos(ang);
+  const ny = Math.sin(ang);
+  const ux = -ny;
+  const uy = nx;
+  const pts: Vec[] = [];
+  for (let i = 0; i <= 32; i++) {
+    const t = -1.1 + (2.2 * i) / 32;
+    const w = off + amp * Math.sin(freq * t + phase);
+    pts.push({ x: nx * w + ux * t, y: ny * w + uy * t });
+  }
+  return pts;
+};
+
+/** Apply a curved cut that removes about `frac` of the shape (keeps the biggest piece). */
+const curvedCut = (s: Shape, rng: () => number): Shape | null => {
+  const ang = rng() * Math.PI * 2;
+  const amp = 0.04 + rng() * 0.07;
+  const freq = 2.2 + rng() * 2.8;
+  const phase = rng() * Math.PI * 2;
+  const frac = 0.1 + rng() * 0.15;
+  const nx = Math.cos(ang);
+  const ny = Math.sin(ang);
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const p of s) for (const [x, y] of p[0]!) {
+    const pr = nx * x + ny * y;
+    lo = Math.min(lo, pr);
+    hi = Math.max(hi, pr);
+  }
+  const a0 = shapeArea(s);
+  const keepBiggest = (off: number): Shape => {
+    const pieces = meaningfulPieces(splitShape(s, waveStroke(ang, off, amp, freq, phase)));
+    if (!pieces.length) return s;
+    let best = pieces[0]!;
+    for (const p of pieces) if (polygonArea(p) > polygonArea(best)) best = p;
+    return [best];
+  };
+  let a = lo;
+  let b = hi;
+  for (let it = 0; it < 16; it++) {
+    const mid = (a + b) / 2;
+    // larger offset → less removed
+    if (1 - shapeArea(keepBiggest(mid)) / a0 > frac) a = mid;
+    else b = mid;
+  }
+  const next = keepBiggest((a + b) / 2);
+  const removed = 1 - shapeArea(next) / a0;
+  return removed > 0.05 ? next : null;
+};
+
 export const makePuzzle = (seed: number, material: Material): Puzzle => {
   const rng = mulberry32(seed);
   const full = area(blockPoly());
   for (let attempt = 0; attempt < 400; attempt++) {
-    const k = 3 + Math.floor(rng() * 3); // 3..5 cuts
+    // About half the puzzles get 1–2 curved, free-form cuts.
+    const curves = rng() < 0.5 ? 0 : 1 + Math.floor(rng() * 2);
+    const k = curves ? 2 + Math.floor(rng() * 2) : 3 + Math.floor(rng() * 3);
     let poly = blockPoly();
     const used: number[] = [];
     let ok = true;
@@ -331,9 +404,28 @@ export const makePuzzle = (seed: number, material: Material): Puzzle => {
       }
       if (!placed) ok = false;
     }
-    const ratio = area(poly) / full;
+    if (!ok) continue;
+    let shape = polyShape(poly);
+    for (let c = 0; c < curves && shape; c++) {
+      const next: Shape | null = curvedCut(shape, rng);
+      if (!next) {
+        ok = false;
+        break;
+      }
+      shape = next;
+    }
+    const ratio = shapeArea(shape) / full;
     if (ok && ratio > 0.34 && ratio < 0.72) {
-      return { seed, target: poly, material, par: k, twist: NO_TWIST, ghost: true, difficulty: 'Practice' };
+      return {
+        seed,
+        target: shape,
+        material,
+        par: k + curves,
+        curvy: curves > 0,
+        twist: NO_TWIST,
+        ghost: true,
+        difficulty: 'Practice',
+      };
     }
   }
   // Extremely unlikely fallback: a simple diamond-ish shape.
@@ -341,15 +433,16 @@ export const makePuzzle = (seed: number, material: Material): Puzzle => {
     seed,
     material,
     par: 4,
+    curvy: false,
     twist: NO_TWIST,
     ghost: true,
     difficulty: 'Practice',
-    target: [
+    target: polyShape([
       { x: 0, y: -0.5 },
       { x: 0.4, y: 0 },
       { x: 0, y: 0.5 },
       { x: -0.4, y: 0 },
-    ],
+    ]),
   };
 };
 
@@ -372,10 +465,16 @@ export const materialForDay = (dayKey: string): Material => {
   return MATERIALS[((n % 3) + 3) % 3]!;
 };
 
+const dayCache = new Map<string, Puzzle>();
 export const puzzleForDay = (dayKey: string): Puzzle => {
-  const p = makePuzzle(hashString(`carve:${dayKey}:v1`), materialForDay(dayKey));
+  const hit = dayCache.get(dayKey);
+  if (hit) return hit;
+  const p = makePuzzle(hashString(`carve:${dayKey}:v2`), materialForDay(dayKey));
   const d = difficultyForDay(dayKey, p.seed);
-  return { ...p, twist: d.twist, ghost: d.ghost, difficulty: d.name };
+  const out = { ...p, twist: d.twist, ghost: d.ghost, difficulty: d.name };
+  if (dayCache.size > 64) dayCache.clear();
+  dayCache.set(dayKey, out);
+  return out;
 };
 
 /** Random practice block with a random twist. */
