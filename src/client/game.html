@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="theme-color" content="#16120f" />
+    <title>Carve</title>
+  </head>
+  <body>
+    <div class="loading" id="loading">CARVE</div>
+    <div class="app hidden" id="app">
+      <header class="top">
+        <div class="brand">
+          <h1>CARVE</h1>
+          <span class="sub" id="dayLabel"></span>
+        </div>
+        <nav class="tabs" role="tablist">
+          <button role="tab" id="tabPlay" aria-selected="true">Carve</button>
+          <button role="tab" id="tabGallery" aria-selected="false">Gallery</button>
+        </nav>
+      </header>
+      <main>
+        <section class="view play" id="viewPlay">
+          <div class="info">
+            <div class="wall" aria-label="Target shadow on the wall">
+              <canvas id="wall"></canvas>
+              <span class="tag">Target shadow</span>
+              <span class="lamp"></span>
+            </div>
+            <div class="panel">
+              <span class="mat-chip"><span class="swatch" id="swatch"></span><span id="matName"></span></span>
+              <p class="goal" id="goal">Drag a line across the block to cut. Match the <b>shadow</b> on the wall.</p>
+              <div class="pips" id="pips" aria-live="polite"></div>
+            </div>
+          </div>
+          <div class="stage" id="stage">
+            <canvas id="gl" aria-hidden="true"></canvas>
+            <canvas id="ui" role="img" aria-label="Carving block. Drag to draw a cut."></canvas>
+            <span class="badge hidden" id="badge"></span>
+            <span class="hint" id="hint">Drag across the block to cut</span>
+          </div>
+          <div class="actions">
+            <div class="grp" id="tools">
+              <button class="btn icon" id="undo" aria-label="Undo last cut" title="Undo (Ctrl+Z)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+              </button>
+              <button class="btn icon" id="reset" aria-label="Start over" title="Start over (R)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+              </button>
+            </div>
+            <div class="staged hidden" id="stagedBar">
+              <button class="btn" id="flip" title="Remove the other side (F)">⇄ Flip</button>
+              <button class="btn ghost" id="cancel" title="Cancel (Esc)">Cancel</button>
+              <button class="btn primary" id="confirm" title="Cut (Enter)">Cut</button>
+            </div>
+            <button class="btn primary" id="submit">Submit carving</button>
+          </div>
+        </section>
+        <section class="view gallery hidden" id="viewGallery" role="tabpanel"></section>
+      </main>
+    </div>
+    <div id="sheetRoot"></div>
+    <script type="module" src="game.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="theme-color" content="#16120f" />
+    <title>Carve</title>
+  </head>
+  <body>
+    <div class="splash" id="splash">
+      <div class="copy">
+        <div class="kicker" id="kicker">Daily sculpting puzzle</div>
+        <h1>CARVE</h1>
+        <p class="desc">Five cuts. One block. Make its shadow match the one on the wall.</p>
+        <div class="meta">
+          <span class="mat-chip"><span class="swatch" id="swatch"></span><span id="matName">—</span></span>
+          <span id="count"></span>
+          <span id="mine"></span>
+        </div>
+        <button class="btn primary cta" id="start">Start carving</button>
+      </div>
+      <div class="wall" aria-label="Target shadow">
+        <canvas id="wall"></canvas>
+        <span class="tag">Shadow</span>
+        <span class="lamp"></span>
+      </div>
+    </div>
+    <script type="module" src="splash.ts"></script>
+  </body>
+</html>
