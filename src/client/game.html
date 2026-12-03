@@ -16,6 +16,7 @@
         </div>
         <nav class="tabs" role="tablist">
           <button role="tab" id="tabPlay" aria-selected="true">Carve</button>
+          <button role="tab" id="tabCreate" aria-selected="false">Create</button>
           <button role="tab" id="tabGallery" aria-selected="false">Gallery</button>
         </nav>
       </header>
@@ -24,12 +25,25 @@
           <div class="info">
             <div class="wall" aria-label="Target shadow on the wall">
               <canvas id="wall"></canvas>
-              <span class="tag">Target shadow</span>
+              <span class="tag" id="wallTag">Target shadow</span>
               <span class="lamp"></span>
             </div>
             <div class="panel">
               <span class="mat-chip"><span class="swatch" id="swatch"></span><span id="matName"></span></span>
-              <p class="goal" id="goal">Drag a line across the block to cut. Match the <b>shadow</b> on the wall.</p>
+              <p class="goal" id="goal"></p>
+              <div class="create-opts hidden" id="createOpts">
+                <div class="seg" id="matSeg" role="radiogroup" aria-label="Material">
+                  <button data-mat="marble" role="radio"><span class="swatch marble"></span>Marble</button>
+                  <button data-mat="wood" role="radio"><span class="swatch wood"></span>Wood</button>
+                  <button data-mat="ice" role="radio"><span class="swatch ice"></span>Ice</button>
+                </div>
+                <div class="seg" id="twistSeg" role="radiogroup" aria-label="How the light turns the shadow">
+                  <button data-twist="none" role="radio">Straight</button>
+                  <button data-twist="rotate" role="radio" title="Tap again for a new angle">↻ Rotate</button>
+                  <button data-twist="mirror" role="radio">⇋ Mirror</button>
+                  <button data-twist="both" role="radio">Both</button>
+                </div>
+              </div>
               <div class="pips" id="pips" aria-live="polite"></div>
             </div>
           </div>

@@ -184,12 +184,105 @@ const minEdge = (p: Poly): number => {
   return m;
 };
 
+// ---------------------------------------------------------------- twists
+// The light doesn't always hit the block head-on: the shadow on the wall can be
+// rotated and/or mirrored relative to the block, so players have to rotate the
+// target in their head. IoU is invariant under these transforms, so scoring
+// stays exact: we always compare in block space.
+
+export type Twist = { rot: number; mirror: boolean };
+export const NO_TWIST: Twist = { rot: 0, mirror: false };
+
+export const applyTwist = (poly: Poly, t: Twist): Poly => {
+  const c = Math.cos(t.rot);
+  const s = Math.sin(t.rot);
+  return poly.map((v) => {
+    const x = t.mirror ? -v.x : v.x;
+    return { x: c * x - s * v.y, y: s * x + c * v.y };
+  });
+};
+
+export const isTwisted = (t: Twist) => t.mirror || Math.abs(Math.sin(t.rot / 2)) > 1e-3;
+
+export const twistLabel = (t: Twist): string => {
+  const rotated = Math.abs(Math.sin(t.rot / 2)) > 1e-3;
+  if (rotated && t.mirror) return 'Rotated & mirrored shadow';
+  if (rotated) return 'Rotated shadow';
+  if (t.mirror) return 'Mirrored shadow';
+  return 'Straight-on shadow';
+};
+
+const STEP = Math.PI / 12; // 15°
+/** A rotation that is clearly not 0° (multiples of 15°, 30°..330°). */
+export const randomRotation = (rng: () => number, quarterOnly = false): number => {
+  if (quarterOnly) return (1 + Math.floor(rng() * 3)) * (Math.PI / 2);
+  return (2 + Math.floor(rng() * 21)) * STEP;
+};
+
+/** Normalise an untrusted twist (from the network). */
+export const sanitizeTwist = (rot: unknown, mirror: unknown): Twist | null => {
+  if (typeof rot !== 'number' || !Number.isFinite(rot) || typeof mirror !== 'boolean') return null;
+  const r = ((rot % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+  return { rot: Math.round(r * 1e4) / 1e4, mirror };
+};
+
+export type Difficulty = { name: string; twist: Twist; ghost: boolean };
+
+/**
+ * Weekly difficulty ramp (UTC weekday):
+ * Mon straight-on · Tue mirrored · Wed quarter-turn · Thu any angle ·
+ * Fri angle + mirror · Sat/Sun angle + mirror with no block outline.
+ */
+export const difficultyForDay = (dayKey: string, seed: number): Difficulty => {
+  const wd = new Date(`${dayKey}T00:00:00Z`).getUTCDay();
+  const rng = mulberry32(seed ^ 0x9e3779b9);
+  switch (wd) {
+    case 1:
+      return { name: 'Easy', twist: NO_TWIST, ghost: true };
+    case 2:
+      return { name: 'Easy+', twist: { rot: 0, mirror: true }, ghost: true };
+    case 3:
+      return { name: 'Medium', twist: { rot: randomRotation(rng, true), mirror: false }, ghost: true };
+    case 4:
+      return { name: 'Medium+', twist: { rot: randomRotation(rng), mirror: false }, ghost: true };
+    case 5:
+      return { name: 'Hard', twist: { rot: randomRotation(rng), mirror: true }, ghost: true };
+    default:
+      return { name: 'Expert', twist: { rot: randomRotation(rng), mirror: true }, ghost: false };
+  }
+};
+
+// ---------------------------------------------------------------- challenges
+
+export const CHALLENGE_MIN_CUTS = 2;
+
+/** Why a player-made carving can't be published, or null if it's fine. */
+export const challengeProblem = (planes: readonly Plane[]): string | null => {
+  const full = area(blockPoly());
+  let p = blockPoly();
+  let real = 0;
+  for (const pl of planes) {
+    const before = area(p);
+    p = clip(p, pl);
+    if (before - area(p) > full * 0.01) real++;
+  }
+  if (real < CHALLENGE_MIN_CUTS) return `Make at least ${CHALLENGE_MIN_CUTS} real cuts`;
+  const ratio = area(p) / full;
+  if (ratio < 0.12) return 'Too little left: keep more of the block';
+  if (ratio > 0.92) return 'Carve a bit more so the shape is interesting';
+  return null;
+};
+
 export type Puzzle = {
   seed: number;
   target: Poly;
   material: Material;
   /** Number of cuts used to make the target (always ≤ MAX_CUTS). */
   par: number;
+  twist: Twist;
+  /** Show the uncut block's outline on the wall as a scale hint. */
+  ghost: boolean;
+  difficulty: string;
 };
 
 export const makePuzzle = (seed: number, material: Material): Puzzle => {
@@ -240,7 +333,7 @@ export const makePuzzle = (seed: number, material: Material): Puzzle => {
     }
     const ratio = area(poly) / full;
     if (ok && ratio > 0.34 && ratio < 0.72) {
-      return { seed, target: poly, material, par: k };
+      return { seed, target: poly, material, par: k, twist: NO_TWIST, ghost: true, difficulty: 'Practice' };
     }
   }
   // Extremely unlikely fallback: a simple diamond-ish shape.
@@ -248,6 +341,9 @@ export const makePuzzle = (seed: number, material: Material): Puzzle => {
     seed,
     material,
     par: 4,
+    twist: NO_TWIST,
+    ghost: true,
+    difficulty: 'Practice',
     target: [
       { x: 0, y: -0.5 },
       { x: 0.4, y: 0 },
@@ -276,5 +372,20 @@ export const materialForDay = (dayKey: string): Material => {
   return MATERIALS[((n % 3) + 3) % 3]!;
 };
 
-export const puzzleForDay = (dayKey: string): Puzzle =>
-  makePuzzle(hashString(`carve:${dayKey}:v1`), materialForDay(dayKey));
+export const puzzleForDay = (dayKey: string): Puzzle => {
+  const p = makePuzzle(hashString(`carve:${dayKey}:v1`), materialForDay(dayKey));
+  const d = difficultyForDay(dayKey, p.seed);
+  return { ...p, twist: d.twist, ghost: d.ghost, difficulty: d.name };
+};
+
+/** Random practice block with a random twist. */
+export const practicePuzzle = (seed: number): Puzzle => {
+  const p = makePuzzle(seed, MATERIALS[seed % MATERIALS.length]!);
+  const rng = mulberry32(seed ^ 0x51ed27);
+  const roll = rng();
+  const twist: Twist =
+    roll < 0.25
+      ? NO_TWIST
+      : { rot: roll < 0.4 ? 0 : randomRotation(rng), mirror: roll > 0.65 || roll < 0.4 };
+  return { ...p, twist, ghost: true, difficulty: 'Practice' };
+};

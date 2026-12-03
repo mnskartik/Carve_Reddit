@@ -13,6 +13,10 @@ import {
   puzzleForDay,
   sanitizePlanes,
   scorePercent,
+  applyTwist,
+  challengeProblem,
+  difficultyForDay,
+  sanitizeTwist,
   type Plane,
 } from './geometry.ts';
 
@@ -85,4 +89,28 @@ test('sanitizePlanes rejects junk', () => {
 test('day numbering', () => {
   assert.equal(dayNumber('2026-12-01'), 1);
   assert.equal(dayNumber('2026-12-03'), 3);
+});
+
+test('twists preserve the score (IoU is invariant)', () => {
+  const a = carve([{ nx: 0.6, ny: 0.8, d: 0.1 }, { nx: -1, ny: 0, d: 0.3 }]);
+  const b = carve([{ nx: 0.8, ny: 0.6, d: 0.15 }]);
+  const t = { rot: 1.234, mirror: true };
+  assert.ok(Math.abs(iou(a, b) - iou(applyTwist(a, t), applyTwist(b, t))) < 1e-9);
+});
+
+test('weekly difficulty ramp', () => {
+  assert.equal(difficultyForDay('2026-12-07', 1).twist.rot, 0); // Monday
+  assert.equal(difficultyForDay('2026-12-07', 1).twist.mirror, false);
+  assert.equal(difficultyForDay('2026-12-08', 1).twist.mirror, true); // Tuesday
+  const sat = difficultyForDay('2026-12-05', 1);
+  assert.equal(sat.ghost, false);
+  assert.ok(sat.twist.rot > 0 && sat.twist.mirror);
+});
+
+test('challenge validation', () => {
+  assert.match(challengeProblem([{ nx: 1, ny: 0, d: 0.2 }])!, /at least/);
+  assert.match(challengeProblem([{ nx: 1, ny: 0, d: 0.46 }, { nx: 0, ny: 1, d: 0.58 }])!, /Carve a bit more/);
+  assert.equal(challengeProblem([{ nx: 1, ny: 0, d: 0.2 }, { nx: 0.6, ny: 0.8, d: 0.2 }]), null);
+  assert.equal(sanitizeTwist('x', true), null);
+  assert.deepEqual(sanitizeTwist(-Math.PI / 2, false), { rot: 4.7124, mirror: false });
 });

@@ -2,43 +2,60 @@ import { Hono } from 'hono';
 import { context } from '@devvit/web/server';
 import type {
   BoardResponse,
+  CreateChallengeResponse,
   ErrorResponse,
   InitResponse,
+  PuzzleInfo,
   SubmitResponse,
 } from '../../shared/api';
-import { dayNumber, isDayKey, sanitizePlanes } from '../../shared/geometry';
+import {
+  MATERIALS,
+  carve,
+  challengeProblem,
+  dayNumber,
+  sanitizePlanes,
+  sanitizeTwist,
+  type Material,
+} from '../../shared/geometry';
 import {
   board,
-  dayForCurrentPost,
+  createChallenge,
   getRank,
   getStats,
   getSubmission,
   hall,
   participants,
+  recentChallenges,
+  scopeForPost,
   submit,
   today,
   topScore,
+  type Scope,
 } from '../core/game';
 
 export const api = new Hono();
 
 const fail = (message: string) => ({ status: 'error', message }) satisfies ErrorResponse;
 
+const puzzleInfo = (s: Scope): PuzzleInfo =>
+  s.kind === 'daily'
+    ? { kind: 'daily', day: s.day, number: dayNumber(s.day) }
+    : { kind: 'challenge', challenge: s.challenge };
+
 api.get('/init', async (c) => {
   try {
-    const day = await dayForCurrentPost();
+    const scope = await scopeForPost();
     const username = context.username ?? null;
     const [count, top, mine, stats] = await Promise.all([
-      participants(day),
-      topScore(day),
-      username ? getSubmission(day, username) : null,
-      username ? getStats(username) : null,
+      participants(scope),
+      topScore(scope),
+      username ? getSubmission(scope, username) : null,
+      username && scope.kind === 'daily' ? getStats(username) : null,
     ]);
-    const rank = mine && username ? await getRank(day, username) : 0;
+    const rank = mine && username ? await getRank(scope, username) : 0;
     return c.json<InitResponse>({
       type: 'init',
-      day,
-      number: dayNumber(day),
+      puzzle: puzzleInfo(scope),
       today: today(),
       username,
       participants: count,
@@ -61,18 +78,21 @@ api.post('/submit', async (c) => {
   } catch {
     return c.json(fail('Bad request'), 400);
   }
-  const { day, planes: raw } = (body ?? {}) as Record<string, unknown>;
-  const planes = sanitizePlanes(raw);
-  if (!isDayKey(day) || !planes) return c.json(fail('Invalid carving'), 400);
-  // Only accept the post's own puzzle day, and never a future day.
-  const postDay = await dayForCurrentPost();
-  if (day !== postDay || day > today()) return c.json(fail('This puzzle is not available'), 400);
+  const planes = sanitizePlanes((body as Record<string, unknown> | null)?.planes);
+  if (!planes) return c.json(fail('Invalid carving'), 400);
   try {
-    const { submission, already } = await submit(day, username, planes);
+    const scope = await scopeForPost();
+    if (scope.kind === 'daily' && scope.day > today()) {
+      return c.json(fail('This puzzle is not available yet'), 400);
+    }
+    if (scope.kind === 'challenge' && scope.challenge.creator === username) {
+      return c.json(fail("You made this one! Share it and see who can match you."), 400);
+    }
+    const { submission, already } = await submit(scope, username, planes);
     const [rank, count, stats] = await Promise.all([
-      getRank(day, username),
-      participants(day),
-      getStats(username),
+      getRank(scope, username),
+      participants(scope),
+      scope.kind === 'daily' ? getStats(username) : null,
     ]);
     return c.json<SubmitResponse>({
       type: 'submit',
@@ -90,12 +110,46 @@ api.post('/submit', async (c) => {
 
 api.get('/board', async (c) => {
   try {
-    const q = c.req.query('day');
-    const day = isDayKey(q) ? q : await dayForCurrentPost();
-    const [top, count, h] = await Promise.all([board(day, 24), participants(day), hall(10)]);
-    return c.json<BoardResponse>({ type: 'board', day, participants: count, top, hall: h });
+    const scope = await scopeForPost();
+    const [top, count, h, challenges] = await Promise.all([
+      board(scope, 24),
+      participants(scope),
+      scope.kind === 'daily' ? hall(10) : Promise.resolve([]),
+      recentChallenges(8, scope.kind === 'challenge' ? scope.challenge.id : undefined),
+    ]);
+    return c.json<BoardResponse>({ type: 'board', participants: count, top, hall: h, challenges });
   } catch (err) {
     console.error('board failed', err);
     return c.json(fail('Could not load the gallery'), 500);
+  }
+});
+
+api.post('/challenge', async (c) => {
+  const username = context.username;
+  if (!username) return c.json(fail('Log in to post a challenge'), 401);
+  let body: Record<string, unknown>;
+  try {
+    body = ((await c.req.json()) ?? {}) as Record<string, unknown>;
+  } catch {
+    return c.json(fail('Bad request'), 400);
+  }
+  const planes = sanitizePlanes(body.planes);
+  const twist = sanitizeTwist(body.rot, body.mirror);
+  const material = MATERIALS.find((m) => m === body.material) as Material | undefined;
+  if (!planes || !twist || !material) return c.json(fail('Invalid challenge'), 400);
+  const problem = challengeProblem(planes);
+  if (problem) return c.json(fail(problem), 400);
+  if (carve(planes).length < 3) return c.json(fail('Invalid challenge'), 400);
+  try {
+    const res = await createChallenge(username, planes, material, twist);
+    if (!res.ok) return c.json(fail(res.message), 429);
+    return c.json<CreateChallengeResponse>({
+      type: 'challenge',
+      id: res.challenge.id,
+      url: res.challenge.url,
+    });
+  } catch (err) {
+    console.error('challenge failed', err);
+    return c.json(fail('Could not post your challenge'), 500);
   }
 });

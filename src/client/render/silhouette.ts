@@ -1,4 +1,13 @@
-import { BLOCK_HH, BLOCK_HW, type Material, type Poly } from '../../shared/geometry';
+import {
+  BLOCK_HH,
+  BLOCK_HW,
+  NO_TWIST,
+  applyTwist,
+  blockPoly,
+  type Material,
+  type Poly,
+  type Twist,
+} from '../../shared/geometry';
 import { MAT_COLORS } from './renderer';
 
 /** Prepare a 2D canvas at device resolution for a CSS box; returns ctx + size. */
@@ -33,6 +42,8 @@ const trace = (ctx: CanvasRenderingContext2D, poly: Poly, m: ReturnType<typeof m
 
 export type WallOpts = {
   target: Poly;
+  /** how the light turns the shadow relative to the block */
+  twist?: Twist;
   carved?: Poly | null;
   /** show where the carving matches / misses */
   compare?: boolean;
@@ -44,16 +55,23 @@ export type WallOpts = {
 export const drawWall = (canvas: HTMLCanvasElement, o: WallOpts) => {
   const { ctx, w, h } = setupCanvas(canvas);
   ctx.clearRect(0, 0, w, h);
-  // leave room for the label along the bottom edge
-  const m = mapper(w, h, 0.8, 0.035);
+  const tw = o.twist ?? NO_TWIST;
+  // Fit the (possibly rotated) block, leaving room for the label at the bottom.
+  const block = applyTwist(blockPoly(), tw);
+  const ex = Math.max(...block.map((v) => Math.abs(v.x)));
+  const ey = Math.max(...block.map((v) => Math.abs(v.y)));
+  const s = Math.min(w / (2 * ex), h / (2 * ey)) * 0.8;
+  const cy = h / 2 - h * 0.035;
+  const m = (x: number, y: number): [number, number] => [w / 2 + x * s, cy - y * s];
+  const target = applyTwist(o.target, tw);
+  const carvedT = o.carved ? applyTwist(o.carved, tw) : null;
 
   if (o.ghostBlock) {
-    const [x0, y0] = m(-BLOCK_HW, BLOCK_HH);
-    const [x1, y1] = m(BLOCK_HW, -BLOCK_HH);
+    trace(ctx, block, m);
     ctx.setLineDash([4, 4]);
     ctx.strokeStyle = 'rgba(40,30,20,0.28)';
     ctx.lineWidth = 1;
-    ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+    ctx.stroke();
     ctx.setLineDash([]);
   }
 
@@ -61,18 +79,20 @@ export const drawWall = (canvas: HTMLCanvasElement, o: WallOpts) => {
   ctx.save();
   ctx.shadowColor = 'rgba(10,8,6,0.55)';
   ctx.shadowBlur = Math.max(3, w * 0.025);
-  trace(ctx, o.target, m);
-  ctx.fillStyle = 'rgba(28,24,22,0.86)';
-  ctx.fill();
+  if (target.length >= 3) {
+    trace(ctx, target, m);
+    ctx.fillStyle = 'rgba(28,24,22,0.86)';
+    ctx.fill();
+  }
   ctx.restore();
 
-  if (o.compare && o.carved && o.carved.length >= 3) {
-    const carved = o.carved;
+  if (o.compare && carvedT && carvedT.length >= 3) {
+    const carved = carvedT;
     // overlap = carved ∩ target in teal
     ctx.save();
     trace(ctx, carved, m);
     ctx.clip();
-    trace(ctx, o.target, m);
+    trace(ctx, target, m);
     ctx.fillStyle = 'rgba(70,200,160,0.92)';
     ctx.fill();
     ctx.restore();

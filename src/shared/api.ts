@@ -1,4 +1,4 @@
-import type { Plane } from './geometry';
+import type { Material, Plane } from './geometry';
 
 export type Stats = {
   played: number;
@@ -14,10 +14,26 @@ export type Submission = {
   ts: number;
 };
 
+/** A player-made puzzle; its target is carve(planes) seen through the twist. */
+export type Challenge = {
+  id: string;
+  creator: string;
+  planes: Plane[];
+  material: Material;
+  rot: number;
+  mirror: boolean;
+  created: number;
+  postId: string;
+  url: string;
+};
+
+export type PuzzleInfo =
+  | { kind: 'daily'; day: string; number: number }
+  | { kind: 'challenge'; challenge: Challenge };
+
 export type InitResponse = {
   type: 'init';
-  day: string;
-  number: number;
+  puzzle: PuzzleInfo;
   today: string;
   username: string | null;
   participants: number;
@@ -26,25 +42,43 @@ export type InitResponse = {
   topScore: number | null;
 };
 
-export type SubmitRequest = { day: string; planes: Plane[] };
+export type SubmitRequest = { planes: Plane[] };
 
 export type SubmitResponse = {
   type: 'submit';
   score: number;
   rank: number;
   participants: number;
-  stats: Stats;
+  stats: Stats | null;
   alreadySubmitted: boolean;
 };
 
 export type BoardEntry = Submission & { rank: number };
 
+export type ChallengeSummary = {
+  id: string;
+  creator: string;
+  material: Material;
+  url: string;
+  plays: number;
+  created: number;
+};
+
 export type BoardResponse = {
   type: 'board';
-  day: string;
   participants: number;
   top: BoardEntry[];
   hall: { username: string; points: number; wins: number }[];
+  challenges: ChallengeSummary[];
 };
+
+export type CreateChallengeRequest = {
+  planes: Plane[];
+  material: Material;
+  rot: number;
+  mirror: boolean;
+};
+
+export type CreateChallengeResponse = { type: 'challenge'; id: string; url: string };
 
 export type ErrorResponse = { status: 'error'; message: string };

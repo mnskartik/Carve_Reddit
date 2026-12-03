@@ -3,6 +3,8 @@
 A daily Reddit puzzle (Devvit Web). Every day there's one block (marble, wood or ice) and one target shadow on the wall. You get **5 straight cuts** to carve the block so its silhouette matches the shadow. Your score is the silhouette similarity (intersection-over-union, 0–100%).
 
 ## Features
+- **The light isn't always head-on**: the shadow on the wall can be rotated and/or mirrored relative to the block, so you have to turn the target in your head before you cut. Difficulty ramps through the week (UTC): Mon straight-on → Tue mirrored → Wed quarter-turn → Thu any angle → Fri angle + mirror → Sat/Sun "Expert", with no block outline on the wall. Scoring compares in block space, so it stays exact.
+- **Community challenges**: the **Create** tab lets anyone carve a shape, pick a material and a twist, and post it as a new challenge post. Each challenge has its own leaderboard and gallery, and creators can watch who matches them. Limit: 3 per user per day, with at least 2 real cuts and a sensible amount of the block remaining (validated on the server). Recent challenges are listed in every post's Gallery.
 - **Daily loop**: one puzzle per UTC day, generated from the date, so every player gets the same block. A scheduled job posts it at 00:01 UTC. One ranked submission per player. Undo is allowed until you submit.
 - **Cutting UX**: drag a line across the block, then adjust it with the endpoint handles. Tap the piece you want to fall (or use Flip), then press Cut. Keys: Enter cuts, F flips, Esc cancels, Ctrl/Cmd+Z undoes, R resets, and Shift snaps the angle to 15°.
 - **Server-side scoring**: the client sends only the cut planes. The server rebuilds the carving and scores it, so scores can't be faked.

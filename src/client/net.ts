@@ -1,4 +1,10 @@
-import type { BoardResponse, InitResponse, SubmitResponse } from '../shared/api';
+import type {
+  BoardResponse,
+  CreateChallengeRequest,
+  CreateChallengeResponse,
+  InitResponse,
+  SubmitResponse,
+} from '../shared/api';
 import type { Plane } from '../shared/geometry';
 
 const getJson = async <T>(url: string, init?: RequestInit): Promise<T> => {
@@ -8,12 +14,14 @@ const getJson = async <T>(url: string, init?: RequestInit): Promise<T> => {
   return data;
 };
 
+const post = (body: unknown): RequestInit => ({
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+});
+
 export const fetchInit = () => getJson<InitResponse>('/api/init');
-export const fetchBoard = (day: string) =>
-  getJson<BoardResponse>(`/api/board?day=${encodeURIComponent(day)}`);
-export const postSubmit = (day: string, planes: Plane[]) =>
-  getJson<SubmitResponse>('/api/submit', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ day, planes }),
-  });
+export const fetchBoard = () => getJson<BoardResponse>('/api/board');
+export const postSubmit = (planes: Plane[]) => getJson<SubmitResponse>('/api/submit', post({ planes }));
+export const postChallenge = (req: CreateChallengeRequest) =>
+  getJson<CreateChallengeResponse>('/api/challenge', post(req));

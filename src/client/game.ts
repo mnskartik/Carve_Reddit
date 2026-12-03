@@ -1,26 +1,32 @@
 import './styles.css';
-import { showLoginPrompt } from '@devvit/web/client';
-import { initialDay } from './postDay';
-import type { BoardResponse, InitResponse, Stats } from '../shared/api';
+import { navigateTo, showLoginPrompt } from '@devvit/web/client';
+import { initialDay, postChallenge } from './postDay';
+import type { BoardResponse, Challenge, InitResponse, Stats } from '../shared/api';
 import {
-  MATERIALS,
+  CHALLENGE_MIN_CUTS,
   MAX_CUTS,
+  NO_TWIST,
   area,
   carve,
   centroid,
+  challengeProblem,
   clip,
   dayNumber,
   flipPlane,
-  makePuzzle,
+  hashString,
   planeFromLine,
+  practicePuzzle,
   puzzleForDay,
+  randomRotation,
   scorePercent,
+  twistLabel,
   type Material,
   type Plane,
   type Poly,
+  type Twist,
   type Vec,
 } from '../shared/geometry';
-import { fetchBoard, fetchInit, postSubmit } from './net';
+import { fetchBoard, fetchInit, postChallenge as publishChallengeReq, postSubmit } from './net';
 import {
   CanvasRenderer,
   GLRenderer,
@@ -60,7 +66,9 @@ const confirmBtn = $<HTMLButtonElement>('confirm');
 
 // ------------------------------------------------------------------ state
 
-type Mode = 'daily' | 'practice';
+/** 'post' = this post's ranked puzzle (daily block or a community challenge). */
+type Mode = 'post' | 'practice' | 'create';
+type TwistKind = 'none' | 'rotate' | 'mirror' | 'both';
 type Staged = { a: Vec; b: Vec; userFlip: boolean };
 type Drag =
   | { kind: 'press'; id: number; sx: number; sy: number; start: Vec }
@@ -69,11 +77,15 @@ type Drag =
 type Chip = { x: number; y: number; vx: number; vy: number; r: number; life: number };
 
 const S = {
-  mode: 'daily' as Mode,
+  mode: 'post' as Mode,
+  /** What this post is: a daily block or a player's challenge. */
   day: initialDay(),
+  challenge: postChallenge() as Challenge | null,
   material: 'marble' as Material,
   seed: 0,
   target: [] as Poly,
+  twist: NO_TWIST as Twist,
+  ghost: true,
   planes: [] as Plane[],
   locked: false,
   staged: null as Staged | null,
@@ -84,7 +96,28 @@ const S = {
   init: null as InitResponse | null,
   stats: null as Stats | null,
   armedSubmit: 0,
+  publishing: false,
   board: null as { at: number; data: BoardResponse } | null,
+  create: { material: 'marble' as Material, kind: 'rotate' as TwistKind, rot: Math.PI / 2 },
+};
+
+const isChallengePost = () => !!S.challenge;
+const isOwnChallenge = () =>
+  !!S.challenge && !!S.init?.username && S.init.username === S.challenge.creator;
+
+/** The target of this post's puzzle (independent of practice/create mode). */
+const postPuzzle = () => {
+  if (S.challenge) {
+    return {
+      target: carve(S.challenge.planes),
+      material: S.challenge.material,
+      twist: { rot: S.challenge.rot, mirror: S.challenge.mirror },
+      seed: hashString(`ch:${S.challenge.id}`),
+      ghost: true,
+      difficulty: 'Challenge',
+    };
+  }
+  return puzzleForDay(S.day);
 };
 
 // ------------------------------------------------------------------ rendering
@@ -262,15 +295,31 @@ const layout = () => {
 };
 
 const drawTargetWall = () => {
+  if (S.mode === 'create') {
+    // Live preview of the shadow solvers will be shown.
+    drawWall(wallCanvas, { target: currentPoly(), twist: S.twist, ghostBlock: true });
+    return;
+  }
   drawWall(wallCanvas, {
     target: S.target,
-    ghostBlock: true,
+    twist: S.twist,
+    ghostBlock: S.ghost,
     compare: S.locked,
     carved: S.locked ? currentPoly() : null,
   });
 };
 
 // ------------------------------------------------------------------ hud
+
+const goalHtml = () => {
+  const tw = `<span class="tw">${twistLabel(S.twist)} · the light isn't always head-on</span>`;
+  if (S.mode === 'practice') return `Practice block. Match the <b>shadow</b>.<br>${tw}`;
+  if (isOwnChallenge()) return `Your challenge. See who can match it in the <b>Gallery</b>.`;
+  if (isChallengePost())
+    return `Match <b>u/${S.challenge!.creator}</b>'s shadow in ${MAX_CUTS} cuts.<br>${tw}`;
+  const d = postPuzzle().difficulty;
+  return `Carve the block so its <b>shadow</b> matches.<br><span class="tw">${d} · ${twistLabel(S.twist)}</span>`;
+};
 
 const updateHud = () => {
   const used = S.planes.length;
@@ -290,35 +339,48 @@ const updateHud = () => {
   undoBtn.disabled = S.locked || used === 0 || S.animating;
   resetBtn.disabled = S.locked || used === 0 || S.animating;
 
-  if (S.locked) {
-    submitBtn.disabled = false;
-    submitBtn.textContent = 'View results';
+  const armed = S.armedSubmit > Date.now();
+  if (S.mode === 'create') {
+    submitBtn.disabled = used < CHALLENGE_MIN_CUTS || S.animating || S.publishing;
+    submitBtn.textContent = S.publishing
+      ? 'Posting…'
+      : armed
+        ? 'Tap again to post it'
+        : 'Post challenge';
+  } else if (S.locked) {
+    submitBtn.disabled = isOwnChallenge();
+    submitBtn.textContent = isOwnChallenge() ? 'Your challenge' : 'View results';
   } else {
     submitBtn.disabled = used === 0 || S.animating;
-    submitBtn.textContent =
-      S.armedSubmit > Date.now()
-        ? `Submit with ${left} unused?`
-        : S.mode === 'practice'
-          ? 'Score it'
-          : 'Submit carving';
+    submitBtn.textContent = armed
+      ? `Submit with ${left} unused?`
+      : S.mode === 'practice'
+        ? 'Score it'
+        : 'Submit carving';
   }
 
   let h = '';
   if (S.locked) h = '';
   else if (staged && sp && !sp.valid) h = 'That line misses the block';
   else if (staged) h = 'Tap a piece to choose what falls';
-  else if (left === 0) h = 'Out of cuts — submit, or undo to rethink';
-  else if (used === 0) h = 'Drag across the block to cut';
+  else if (left === 0) h = S.mode === 'create' ? 'Done? Post it!' : 'Out of cuts. Submit, or undo to rethink';
+  else if (used === 0)
+    h = S.mode === 'create' ? 'Carve any shape. Others will try to match it' : 'Drag across the block to cut';
   hint.textContent = h;
   hint.style.opacity = h && S.drag?.kind !== 'draw' ? '1' : '0';
 
-  badge.classList.toggle('hidden', !(S.mode === 'practice' || S.locked));
-  badge.textContent =
+  const badgeText =
     S.mode === 'practice'
       ? 'PRACTICE · UNRANKED'
-      : S.init?.mine
-        ? `SUBMITTED · ${S.init.mine.score}%`
-        : 'SUBMITTED';
+      : S.mode === 'create'
+        ? 'CREATING A CHALLENGE'
+        : isOwnChallenge()
+          ? `YOUR CHALLENGE · ${S.init?.participants ?? 0} PLAYED`
+          : S.locked
+            ? `SUBMITTED · ${S.init?.mine?.score ?? ''}%`
+            : '';
+  badge.classList.toggle('hidden', !badgeText);
+  badge.textContent = badgeText;
 
   stage.style.cursor = S.locked ? 'default' : 'crosshair';
   uiCanvas.setAttribute(
@@ -327,36 +389,81 @@ const updateHud = () => {
   );
 };
 
+const syncCreateOpts = () => {
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#matSeg button'))
+    b.setAttribute('aria-checked', String(b.dataset.mat === S.create.material));
+  for (const b of document.querySelectorAll<HTMLButtonElement>('#twistSeg button'))
+    b.setAttribute('aria-checked', String(b.dataset.twist === S.create.kind));
+};
+
+const createTwist = (): Twist => {
+  const k = S.create.kind;
+  return {
+    rot: k === 'rotate' || k === 'both' ? S.create.rot : 0,
+    mirror: k === 'mirror' || k === 'both',
+  };
+};
+
+const applyMaterial = (m: Material) => {
+  S.material = m;
+  document.documentElement.dataset.mat = m;
+  $('swatch').className = `swatch ${m}`;
+  $('matName').textContent = `${cap(m)} block`;
+};
+
 const setPuzzle = (mode: Mode, seed?: number) => {
   S.mode = mode;
-  if (mode === 'daily') {
-    const p = puzzleForDay(S.day);
-    S.material = p.material;
+  S.armedSubmit = 0;
+  if (mode === 'post') {
+    const p = postPuzzle();
+    applyMaterial(p.material);
     S.seed = p.seed;
     S.target = p.target;
+    S.twist = p.twist;
+    S.ghost = p.ghost;
     const mine = S.init?.mine;
-    S.planes = mine ? [...mine.planes] : [];
-    S.locked = !!mine;
-    $('dayLabel').textContent = `#${dayNumber(S.day)} · ${new Date(
-      `${S.day}T12:00:00Z`
-    ).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
-  } else {
-    const s = seed ?? Math.floor(Math.random() * 2 ** 31);
-    const mat = MATERIALS[s % MATERIALS.length]!;
-    const p = makePuzzle(s, mat);
-    S.material = p.material;
+    if (isOwnChallenge()) {
+      S.planes = [...S.challenge!.planes];
+      S.locked = true;
+    } else {
+      S.planes = mine ? [...mine.planes] : [];
+      S.locked = !!mine;
+    }
+    $('dayLabel').textContent = S.challenge
+      ? `Challenge by u/${S.challenge.creator}`
+      : `#${dayNumber(S.day)} · ${new Date(`${S.day}T12:00:00Z`).toLocaleDateString(undefined, {
+          month: 'short',
+          day: 'numeric',
+        })}`;
+  } else if (mode === 'practice') {
+    const p = practicePuzzle(seed ?? Math.floor(Math.random() * 2 ** 31));
+    applyMaterial(p.material);
     S.seed = p.seed;
     S.target = p.target;
+    S.twist = p.twist;
+    S.ghost = true;
     S.planes = [];
     S.locked = false;
     $('dayLabel').textContent = 'Practice';
+  } else {
+    applyMaterial(S.create.material);
+    S.seed = Math.floor(Math.random() * 1e6);
+    S.target = [];
+    S.twist = createTwist();
+    S.ghost = true;
+    S.planes = [];
+    S.locked = false;
+    $('dayLabel').textContent = 'New challenge';
+    syncCreateOpts();
   }
+  const creating = mode === 'create';
+  $('createOpts').classList.toggle('hidden', !creating);
+  $('goal').classList.toggle('hidden', creating);
+  $('goal').innerHTML = creating ? '' : goalHtml();
+  $('wallTag').textContent = creating ? 'Solvers see' : 'Target shadow';
   S.staged = null;
   S.fall = null;
   S.chips = [];
-  document.documentElement.dataset.mat = S.material;
-  $('swatch').className = `swatch ${S.material}`;
-  $('matName').textContent = `${cap(S.material)} block`;
   drawTargetWall();
   updateHud();
   requestRender();
@@ -381,7 +488,7 @@ stage.addEventListener('pointerdown', (e) => {
   if (S.locked || S.animating || S.drag) return;
   if (e.pointerType === 'mouse' && e.button !== 0) return;
   if (S.planes.length >= MAX_CUTS) {
-    flashHint('Out of cuts — submit, or undo to rethink');
+    flashHint(S.mode === 'create' ? 'That’s 5 cuts. Post it, or undo' : 'Out of cuts. Submit, or undo to rethink');
     return;
   }
   stage.setPointerCapture(e.pointerId);
@@ -484,7 +591,10 @@ const confirmCut = () => {
   const edge = kept.filter(
     (v) => Math.abs(sp.plane.nx * v.x + sp.plane.ny * v.y - sp.plane.d) < 1e-6
   );
-  const [e0, e1] = edge.length >= 2 ? [edge[0]!, edge[edge.length - 1]!] : [centroid(removed), centroid(removed)];
+  const [e0, e1] =
+    edge.length >= 2
+      ? [edge[0]!, edge[edge.length - 1]!]
+      : [centroid(removed), centroid(removed)];
   if (!reducedMotion) {
     for (let i = 0; i < 26; i++) {
       const t = Math.random();
@@ -505,7 +615,15 @@ const confirmCut = () => {
   }
   const pivot = centroid(removed);
   const dir = Math.sign(sp.plane.nx) || 1;
-  const fall: Fall = { plane: sp.plane, before: S.planes.length - 1, dx: 0, dy: 0, angle: 0, alpha: 1, pivot };
+  const fall: Fall = {
+    plane: sp.plane,
+    before: S.planes.length - 1,
+    dx: 0,
+    dy: 0,
+    angle: 0,
+    alpha: 1,
+    pivot,
+  };
   S.fall = fall;
   S.animating = true;
   updateHud();
@@ -538,6 +656,7 @@ const finishCut = () => {
   S.fall = null;
   S.chips = [];
   S.animating = false;
+  if (S.mode === 'create') drawTargetWall();
   updateHud();
   requestRender();
 };
@@ -548,6 +667,7 @@ const undo = () => {
     S.staged = null;
   } else if (S.planes.length) {
     S.planes.pop();
+    if (S.mode === 'create') drawTargetWall();
   }
   updateHud();
   requestRender();
@@ -557,6 +677,7 @@ const reset = () => {
   if (S.locked || S.animating) return;
   S.planes = [];
   S.staged = null;
+  if (S.mode === 'create') drawTargetWall();
   updateHud();
   requestRender();
 };
@@ -575,21 +696,39 @@ const cancel = () => {
 };
 
 const verdict = (s: number) =>
-  s >= 98 ? 'Flawless.' : s >= 93 ? 'A masterwork.' : s >= 85 ? 'Fine work.' : s >= 70 ? 'Getting there.' : 'A rough cut.';
+  s >= 98
+    ? 'Flawless.'
+    : s >= 93
+      ? 'A masterwork.'
+      : s >= 85
+        ? 'Fine work.'
+        : s >= 70
+          ? 'Getting there.'
+          : 'A rough cut.';
+
+/** Two-tap confirm: returns true if the action should proceed now. */
+const armed = () => {
+  if (S.armedSubmit > Date.now()) {
+    S.armedSubmit = 0;
+    return true;
+  }
+  S.armedSubmit = Date.now() + 3000;
+  updateHud();
+  window.setTimeout(updateHud, 3100);
+  return false;
+};
 
 const submit = async () => {
+  if (S.mode === 'create') {
+    await publish();
+    return;
+  }
   if (S.locked) {
-    showResults();
+    if (!isOwnChallenge()) showResults();
     return;
   }
   if (!S.planes.length || S.animating) return;
-  const left = MAX_CUTS - S.planes.length;
-  if (left > 0 && S.armedSubmit < Date.now()) {
-    S.armedSubmit = Date.now() + 3000;
-    updateHud();
-    window.setTimeout(updateHud, 3100);
-    return;
-  }
+  if (MAX_CUTS - S.planes.length > 0 && !armed()) return;
   S.armedSubmit = 0;
   S.staged = null;
   const score = scorePercent(currentPoly(), S.target);
@@ -614,7 +753,7 @@ const submit = async () => {
   submitBtn.disabled = true;
   submitBtn.textContent = 'Submitting…';
   try {
-    const res = await postSubmit(S.day, S.planes);
+    const res = await postSubmit(S.planes);
     S.stats = res.stats;
     S.init = {
       ...S.init,
@@ -640,14 +779,88 @@ const submit = async () => {
   }
 };
 
-// ------------------------------------------------------------------ results sheet
+// ------------------------------------------------------------------ create & publish
+
+const publish = async () => {
+  if (S.publishing || S.animating) return;
+  const problem = challengeProblem(S.planes);
+  if (problem) {
+    flashHint(problem);
+    return;
+  }
+  if (!S.init?.username) {
+    toast('Log in to post a challenge');
+    showLoginPrompt();
+    return;
+  }
+  if (!armed()) return;
+  S.staged = null;
+  S.publishing = true;
+  updateHud();
+  try {
+    const tw = S.twist;
+    const res = await publishChallengeReq({
+      planes: S.planes,
+      material: S.material,
+      rot: tw.rot,
+      mirror: tw.mirror,
+    });
+    S.board = null;
+    showPublished(res.url);
+  } catch (err) {
+    toast(err instanceof Error ? err.message : 'Could not post your challenge');
+  } finally {
+    S.publishing = false;
+    updateHud();
+  }
+};
+
+const showPublished = (url: string) => {
+  const sheet = openSheet('Challenge posted');
+  const top = el('div', 'result-top');
+  const wall = el('div', 'wall');
+  const c = el('canvas');
+  wall.append(c, el('span', 'tag', 'Your challenge'), el('span', 'lamp'));
+  const txt = el('div');
+  txt.append(
+    el('div', 'verdict', 'Your challenge is live!'),
+    el('div', 'rankline', 'It’s a new post in this community. Anyone who matches your shadow lands on its leaderboard.')
+  );
+  top.append(wall, txt);
+  sheet.append(top);
+  const row = el('div', 'row');
+  row.style.marginTop = '16px';
+  const open = el('button', 'btn primary', 'Open my challenge');
+  open.addEventListener('click', () => navigateTo(url));
+  const again = el('button', 'btn', 'Make another');
+  again.addEventListener('click', () => {
+    closeSheet();
+    setPuzzle('create');
+  });
+  row.append(open, again);
+  sheet.append(row);
+  const poly = currentPoly();
+  requestAnimationFrame(() => drawWall(c, { target: poly, twist: S.twist, ghostBlock: true }));
+};
+
+const pickTwist = (kind: TwistKind) => {
+  // Tapping Rotate/Both again rolls a new angle.
+  if ((kind === 'rotate' || kind === 'both') && (S.create.kind === kind || S.create.rot === 0)) {
+    let r = S.create.rot;
+    while (r === S.create.rot) r = randomRotation(Math.random);
+    S.create.rot = r;
+  }
+  S.create.kind = kind;
+  S.twist = createTwist();
+  syncCreateOpts();
+  drawTargetWall();
+};
+
+// ------------------------------------------------------------------ sheets
 
 const closeSheet = () => $('sheetRoot').replaceChildren();
 
-const showResults = (local?: { score: number; guest?: boolean }) => {
-  const mine = S.init?.mine;
-  const score = local?.score ?? mine?.score ?? 0;
-  const root = $('sheetRoot');
+const openSheet = (label: string) => {
   const back = el('div', 'sheet-backdrop');
   back.addEventListener('click', (e) => {
     if (e.target === back) closeSheet();
@@ -655,7 +868,17 @@ const showResults = (local?: { score: number; guest?: boolean }) => {
   const sheet = el('div', 'sheet');
   sheet.setAttribute('role', 'dialog');
   sheet.setAttribute('aria-modal', 'true');
-  sheet.setAttribute('aria-label', 'Your result');
+  sheet.setAttribute('aria-label', label);
+  back.append(sheet);
+  $('sheetRoot').replaceChildren(back);
+  return sheet;
+};
+
+const showResults = (local?: { score: number; guest?: boolean }) => {
+  const mine = S.init?.mine;
+  const score = local?.score ?? mine?.score ?? 0;
+  const ranked = S.mode === 'post' && !local?.guest;
+  const sheet = openSheet('Your result');
 
   const top = el('div', 'result-top');
   const wall = el('div', 'wall');
@@ -666,7 +889,8 @@ const showResults = (local?: { score: number; guest?: boolean }) => {
   let rankText = '';
   if (local?.guest) rankText = 'Log in to put this on the leaderboard.';
   else if (S.mode === 'practice') rankText = 'Practice block · not ranked';
-  else if (mine) rankText = `Rank #${mine.rank} of ${S.init?.participants ?? 1} · ${S.planes.length}/${MAX_CUTS} cuts`;
+  else if (mine)
+    rankText = `Rank #${mine.rank} of ${S.init?.participants ?? 1}${isChallengePost() ? ' solvers' : ''} · ${S.planes.length}/${MAX_CUTS} cuts`;
   txt.append(el('div', 'rankline', rankText));
   top.append(wall, txt);
   sheet.append(top);
@@ -687,7 +911,7 @@ const showResults = (local?: { score: number; guest?: boolean }) => {
   sheet.append(legend);
 
   const st = S.stats ?? S.init?.stats;
-  if (st && S.mode === 'daily' && !local?.guest) {
+  if (st && ranked && !isChallengePost()) {
     const stats = el('div', 'stats');
     for (const [v, l] of [
       [st.played, 'Played'],
@@ -713,42 +937,43 @@ const showResults = (local?: { score: number; guest?: boolean }) => {
     row.append(b);
     return b;
   };
-  if (local?.guest) {
-    btn('Log in to rank', 'primary', () => {
-      showLoginPrompt();
-    });
-  }
-  if (S.mode === 'daily') {
+  if (local?.guest) btn('Log in to rank', 'primary', () => showLoginPrompt());
+  if (S.mode === 'post') {
     btn('Share result', local?.guest ? '' : 'primary', () => void share(score));
     btn('See gallery', '', () => {
       closeSheet();
       switchTab('gallery');
-    });
-    btn('Practice block', '', () => {
-      closeSheet();
-      setPuzzle('practice');
     });
   } else {
     btn('Next practice block', 'primary', () => {
       closeSheet();
       setPuzzle('practice');
     });
-    btn("Back to today's block", '', () => {
+    btn('Back to this post', '', () => {
       closeSheet();
-      setPuzzle('daily');
+      setPuzzle('post');
+    });
+  }
+  btn('Create a challenge', '', () => {
+    closeSheet();
+    switchTab('create');
+  });
+  if (S.mode === 'post') {
+    btn('Practice block', '', () => {
+      closeSheet();
+      setPuzzle('practice');
     });
   }
   sheet.append(row);
-  if (S.mode === 'daily' && !local?.guest) {
+  if (ranked && !isChallengePost()) {
     sheet.append(
       el('p', 'note', 'Top 3 sculptors each day earn flair: 🥇 Master · 🥈 Fine · 🥉 Sculptor')
     );
   }
 
-  back.append(sheet);
-  root.replaceChildren(back);
+  const carved = currentPoly();
   requestAnimationFrame(() =>
-    drawWall(c, { target: S.target, carved: currentPoly(), compare: true })
+    drawWall(c, { target: S.target, twist: S.twist, carved, compare: true })
   );
   (row.querySelector('.btn') as HTMLButtonElement | null)?.focus({ preventScroll: true });
 };
@@ -756,10 +981,13 @@ const showResults = (local?: { score: number; guest?: boolean }) => {
 const share = async (score: number) => {
   const filled = Math.round(score / 10);
   const bar = '🟩'.repeat(filled) + '⬜'.repeat(10 - filled);
-  const text = `CARVE #${dayNumber(S.day)} · ${cap(S.material)}\n🗿 ${score}% match · ${S.planes.length}/${MAX_CUTS} cuts\n${bar}`;
+  const head = S.challenge
+    ? `CARVE challenge by u/${S.challenge.creator}`
+    : `CARVE #${dayNumber(S.day)} · ${cap(S.material)}`;
+  const text = `${head} · ${twistLabel(S.twist)}\n🗿 ${score}% match · ${S.planes.length}/${MAX_CUTS} cuts\n${bar}`;
   try {
     await navigator.clipboard.writeText(text);
-    toast('Result copied — paste it in the comments!');
+    toast('Result copied. Paste it in the comments!');
   } catch {
     toast('Copy not available here');
   }
@@ -772,18 +1000,25 @@ const toast = (msg: string) => {
   t.setAttribute('role', 'status');
   document.body.append(t);
   window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => t.remove(), 2400);
+  toastTimer = window.setTimeout(() => t.remove(), 2600);
 };
 
-// ------------------------------------------------------------------ gallery
+// ------------------------------------------------------------------ tabs & gallery
 
-const switchTab = (tab: 'play' | 'gallery') => {
+type Tab = 'play' | 'create' | 'gallery';
+const switchTab = (tab: Tab) => {
   $('tabPlay').setAttribute('aria-selected', String(tab === 'play'));
+  $('tabCreate').setAttribute('aria-selected', String(tab === 'create'));
   $('tabGallery').setAttribute('aria-selected', String(tab === 'gallery'));
-  $('viewPlay').classList.toggle('hidden', tab !== 'play');
+  $('viewPlay').classList.toggle('hidden', tab === 'gallery');
   $('viewGallery').classList.toggle('hidden', tab !== 'gallery');
-  if (tab === 'gallery') void loadGallery();
-  else layout();
+  if (tab === 'gallery') {
+    void loadGallery();
+    return;
+  }
+  if (tab === 'create' && S.mode !== 'create') setPuzzle('create');
+  if (tab === 'play' && S.mode === 'create') setPuzzle('post');
+  layout();
 };
 
 const loadGallery = async () => {
@@ -791,7 +1026,7 @@ const loadGallery = async () => {
   if (!S.board || Date.now() - S.board.at > 30_000) {
     if (!S.board) g.replaceChildren(el('div', 'empty', 'Loading the gallery…'));
     try {
-      S.board = { at: Date.now(), data: await fetchBoard(S.day) };
+      S.board = { at: Date.now(), data: await fetchBoard() };
     } catch {
       g.replaceChildren(el('div', 'empty', 'Could not load the gallery. Try again in a moment.'));
       return;
@@ -802,19 +1037,21 @@ const loadGallery = async () => {
 
 const renderGallery = (b: BoardResponse) => {
   const g = $('viewGallery');
-  const puzzle = puzzleForDay(b.day);
-  const played = !!S.init?.mine || (S.mode === 'daily' && S.locked);
+  const puzzle = postPuzzle();
+  const played = !!S.init?.mine || isOwnChallenge();
+  const ch = S.challenge;
   g.replaceChildren();
-  g.append(el('h2', '', "Today's finest carvings"));
+  g.append(el('h2', '', ch ? `Best matches for u/${ch.creator}'s challenge` : "Today's finest carvings"));
+  const who = `${b.participants.toLocaleString()} ${ch ? 'solver' : 'sculptor'}${b.participants === 1 ? '' : 's'}`;
   g.append(
     el(
       'div',
       'meta',
-      `Carve #${dayNumber(b.day)} · ${cap(puzzle.material)} · ${b.participants.toLocaleString()} sculptor${b.participants === 1 ? '' : 's'}${played ? '' : ' · submit yours to reveal their carvings'}`
+      `${ch ? 'Community challenge' : `Carve #${dayNumber(S.day)}`} · ${cap(puzzle.material)} · ${who}${played ? '' : ' · submit yours to reveal their carvings'}`
     )
   );
   if (!b.top.length) {
-    g.append(el('div', 'empty', 'No carvings yet. Be the first sculptor today!'));
+    g.append(el('div', 'empty', ch ? 'Nobody has matched it yet. Be the first!' : 'No carvings yet. Be the first sculptor today!'));
   } else {
     const grid = el('div', 'grid');
     const todo: [HTMLCanvasElement, Poly][] = [];
@@ -836,28 +1073,59 @@ const renderGallery = (b: BoardResponse) => {
     });
   }
 
-  g.append(el('h2', '', 'Hall of Sculptors'));
-  g.append(el('div', 'meta', 'All-time points (sum of daily match %). Daily top 3 earn flair.'));
-  if (!b.hall.length) {
-    g.append(el('div', 'empty', 'The hall is empty — for now.'));
+  // Community challenges: player-made puzzles to play next.
+  g.append(el('h2', '', 'Community challenges'));
+  g.append(el('div', 'meta', 'Shapes carved by players. Match them, or post your own.'));
+  const ctaRow = el('div', 'cta-row');
+  const make = el('button', 'btn primary', '+ Create a challenge');
+  make.addEventListener('click', () => switchTab('create'));
+  ctaRow.append(make);
+  g.append(ctaRow);
+  if (!b.challenges.length) {
+    g.append(el('div', 'empty', 'No challenges yet. Carve the first one!'));
   } else {
-    const ol = el('ol', 'hall');
-    b.hall.forEach((h, i) => {
+    const ul = el('ul', 'challenges');
+    for (const c of b.challenges) {
       const li = el('li');
       li.append(
-        el('span', 'n', `${i + 1}`),
-        el('span', 'u', `u/${h.username}${h.wins ? `  ·  🥇×${h.wins}` : ''}`),
-        el('span', 'p', h.points.toLocaleString())
+        el('span', `swatch ${c.material}`),
+        el('span', 'u', `u/${c.creator}`),
+        el('span', 'n', `${c.plays} played`)
       );
-      ol.append(li);
-    });
-    g.append(ol);
+      const playBtn = el('button', 'btn', 'Play');
+      playBtn.setAttribute('aria-label', `Play u/${c.creator}'s challenge`);
+      playBtn.addEventListener('click', () => navigateTo(c.url));
+      li.append(playBtn);
+      ul.append(li);
+    }
+    g.append(ul);
+  }
+
+  if (!ch) {
+    g.append(el('h2', '', 'Hall of Sculptors'));
+    g.append(el('div', 'meta', 'All-time points (sum of daily match %). Daily top 3 earn flair.'));
+    if (!b.hall.length) {
+      g.append(el('div', 'empty', 'The hall is empty, for now.'));
+    } else {
+      const ol = el('ol', 'hall');
+      b.hall.forEach((h, i) => {
+        const li = el('li');
+        li.append(
+          el('span', 'n', `${i + 1}`),
+          el('span', 'u', `u/${h.username}${h.wins ? `  ·  🥇×${h.wins}` : ''}`),
+          el('span', 'p', h.points.toLocaleString())
+        );
+        ol.append(li);
+      });
+      g.append(ol);
+    }
   }
 };
 
 // ------------------------------------------------------------------ wiring
 
 $('tabPlay').addEventListener('click', () => switchTab('play'));
+$('tabCreate').addEventListener('click', () => switchTab('create'));
 $('tabGallery').addEventListener('click', () => switchTab('gallery'));
 undoBtn.addEventListener('click', undo);
 resetBtn.addEventListener('click', reset);
@@ -865,6 +1133,17 @@ $('flip').addEventListener('click', flip);
 $('cancel').addEventListener('click', cancel);
 confirmBtn.addEventListener('click', confirmCut);
 submitBtn.addEventListener('click', () => void submit());
+for (const b of document.querySelectorAll<HTMLButtonElement>('#matSeg button')) {
+  b.addEventListener('click', () => {
+    S.create.material = b.dataset.mat as Material;
+    applyMaterial(S.create.material);
+    syncCreateOpts();
+    requestRender();
+  });
+}
+for (const b of document.querySelectorAll<HTMLButtonElement>('#twistSeg button')) {
+  b.addEventListener('click', () => pickTwist(b.dataset.twist as TwistKind));
+}
 
 window.addEventListener('keydown', (e) => {
   if ($('sheetRoot').childElementCount) {
@@ -901,14 +1180,18 @@ document.addEventListener('visibilitychange', () => {
 const boot = async () => {
   try {
     S.init = await fetchInit();
-    S.day = S.init.day;
+    if (S.init.puzzle.kind === 'challenge') S.challenge = S.init.puzzle.challenge;
+    else {
+      S.challenge = null;
+      S.day = S.init.puzzle.day;
+    }
     S.stats = S.init.stats;
   } catch (err) {
     console.warn('init failed; playing offline', err);
   }
   $('loading').remove();
   $('app').classList.remove('hidden');
-  setPuzzle('daily');
+  setPuzzle('post');
   layout();
   if (S.init?.mine) showResults();
 };

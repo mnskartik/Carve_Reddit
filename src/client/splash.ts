@@ -1,21 +1,40 @@
 import './styles.css';
 import { requestExpandedMode } from '@devvit/web/client';
-import { initialDay } from './postDay';
-import { dayNumber, puzzleForDay } from '../shared/geometry';
+import type { Challenge } from '../shared/api';
+import { carve, dayNumber, puzzleForDay, twistLabel } from '../shared/geometry';
 import { drawWall } from './render/silhouette';
+import { initialDay, postChallenge } from './postDay';
 import { fetchInit } from './net';
 
 const $ = (id: string) => document.getElementById(id)!;
 const cap = (s: string) => s[0]!.toUpperCase() + s.slice(1);
 
 let day = initialDay();
+let challenge: Challenge | null = postChallenge();
+
 const paint = () => {
+  if (challenge) {
+    const ch = challenge;
+    const twist = { rot: ch.rot, mirror: ch.mirror };
+    document.documentElement.dataset.mat = ch.material;
+    $('swatch').className = `swatch ${ch.material}`;
+    $('matName').textContent = `${cap(ch.material)} · ${twistLabel(twist)}`;
+    $('kicker').textContent = `Community challenge · by u/${ch.creator}`;
+    $('desc').textContent = `u/${ch.creator} carved this shadow. Can you match it in five cuts?`;
+    drawWall($('wall') as HTMLCanvasElement, { target: carve(ch.planes), twist, ghostBlock: true });
+    return;
+  }
   const puzzle = puzzleForDay(day);
   document.documentElement.dataset.mat = puzzle.material;
   $('swatch').className = `swatch ${puzzle.material}`;
-  $('matName').textContent = cap(puzzle.material);
+  $('matName').textContent = `${cap(puzzle.material)} · ${puzzle.difficulty}`;
   $('kicker').textContent = `Daily sculpting puzzle · #${dayNumber(day)}`;
-  drawWall($('wall') as HTMLCanvasElement, { target: puzzle.target, ghostBlock: true });
+  $('desc').textContent = `Five cuts. One block. ${twistLabel(puzzle.twist)}: make its shadow match.`;
+  drawWall($('wall') as HTMLCanvasElement, {
+    target: puzzle.target,
+    twist: puzzle.twist,
+    ghostBlock: puzzle.ghost,
+  });
 };
 
 paint();
@@ -25,13 +44,21 @@ $('start').addEventListener('click', (e) => requestExpandedMode(e, 'game'));
 
 fetchInit()
   .then((init) => {
-    if (init.day !== day) {
-      day = init.day;
-      paint();
+    if (init.puzzle.kind === 'challenge') challenge = init.puzzle.challenge;
+    else if (init.puzzle.day !== day || challenge) {
+      challenge = null;
+      day = init.puzzle.day;
     }
+    paint();
     const n = init.participants;
-    $('count').textContent = n ? `${n.toLocaleString()} sculptor${n === 1 ? '' : 's'}` : 'Be the first sculptor';
-    if (init.mine) {
+    const noun = challenge ? 'solver' : 'sculptor';
+    $('count').textContent = n
+      ? `${n.toLocaleString()} ${noun}${n === 1 ? '' : 's'}`
+      : `Be the first ${noun}`;
+    if (challenge && init.username === challenge.creator) {
+      $('mine').textContent = 'Your challenge';
+      $('start').textContent = 'See who matched it';
+    } else if (init.mine) {
       $('mine').textContent = `You: ${init.mine.score}% · #${init.mine.rank}`;
       $('start').textContent = 'View results';
     } else if (init.topScore !== null) {
@@ -39,5 +66,5 @@ fetchInit()
     }
   })
   .catch(() => {
-    /* splash still works offline: target is deterministic */
+    /* splash still works offline: the target is in the post data */
   });

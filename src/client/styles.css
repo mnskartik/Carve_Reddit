@@ -97,6 +97,7 @@ button:focus-visible, [tabindex]:focus-visible {
   inset: 0;
   display: grid;
   grid-template-rows: auto 1fr;
+  grid-template-columns: minmax(0, 1fr);
   padding: calc(var(--safe-t) + 6px) calc(var(--safe-r) + var(--pad)) 0 calc(var(--safe-l) + var(--pad));
 }
 .top {
@@ -106,7 +107,8 @@ button:focus-visible, [tabindex]:focus-visible {
   gap: 10px;
   min-height: 48px;
 }
-.brand { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.top > * { min-width: 0; }
+.brand { display: flex; align-items: baseline; gap: 10px; min-width: 0; flex: 1 1 auto; overflow: hidden; }
 .brand h1 {
   margin: 0;
   font-family: var(--serif);
@@ -131,7 +133,7 @@ button:focus-visible, [tabindex]:focus-visible {
 }
 .tabs button {
   min-height: 36px;
-  padding: 0 14px;
+  padding: 0 clamp(9px, 2.6vw, 14px);
   border-radius: 999px;
   font-size: 14px;
   font-weight: 600;
@@ -140,13 +142,45 @@ button:focus-visible, [tabindex]:focus-visible {
 .tabs button[aria-selected='true'] { background: var(--panel-2); color: var(--text); }
 
 main { position: relative; min-height: 0; }
+.goal .tw { display: inline-block; margin-top: 2px; color: var(--muted); font-size: 0.86em; }
+
+/* create-mode pickers */
+.create-opts { display: flex; flex-direction: column; gap: 6px; }
+.seg {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.seg button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 34px;
+  padding: 0 10px;
+  border-radius: 99px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+.seg button .swatch { width: 14px; height: 14px; border-radius: 4px; }
+.seg button[aria-checked='true'] { color: var(--accent-ink); background: var(--accent); border-color: transparent; }
+
+/* community challenge list */
+.challenges { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.challenges li { display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 12px; border-radius: 10px; background: var(--panel); font-size: 14px; }
+.challenges .u { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.challenges .n { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.challenges .btn { min-height: 36px; padding: 0 14px; font-size: 13px; }
+.gallery .cta-row { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0 4px; }
 .view { position: absolute; inset: 0; }
 
 /* ---------------------------------------------------------------- play view */
 .play {
   display: grid;
   gap: var(--pad);
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto;
   grid-template-areas: 'info' 'stage' 'actions';
   padding-bottom: calc(var(--safe-b) + var(--pad));
@@ -154,10 +188,11 @@ main { position: relative; min-height: 0; }
 .info {
   grid-area: info;
   display: grid;
-  grid-template-columns: auto 1fr;
+  grid-template-columns: auto minmax(0, 1fr);
   gap: var(--pad);
   align-items: stretch;
 }
+.goal { overflow-wrap: anywhere; }
 .wall {
   position: relative;
   width: clamp(92px, 26vmin, 150px);
@@ -311,6 +346,8 @@ main { position: relative; min-height: 0; }
   .btn { padding: 0 12px; font-size: 14px; }
   .brand .sub { display: none; }
   .pip { width: 20px; }
+  .tabs button { font-size: 13px; }
+  .seg button { padding: 0 8px; font-size: 12px; }
 }
 
 /* ---------------------------------------------------------------- gallery */
@@ -320,6 +357,7 @@ main { position: relative; min-height: 0; }
   padding-bottom: calc(var(--safe-b) + 24px);
   overscroll-behavior: contain;
 }
+.gallery h2 { overflow-wrap: anywhere; }
 .gallery h2 {
   font-family: var(--serif);
   font-size: 18px;
@@ -329,7 +367,7 @@ main { position: relative; min-height: 0; }
 .gallery .meta { color: var(--muted); font-size: 13px; margin: -6px 2px 12px; }
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(140px, 42vw), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(140px, 40vw), 1fr));
   gap: 10px;
 }
 .card {

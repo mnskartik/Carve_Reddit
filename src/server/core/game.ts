@@ -1,5 +1,5 @@
 import { context, reddit, redis } from '@devvit/web/server';
-import type { BoardEntry, Stats, Submission } from '../../shared/api';
+import type { BoardEntry, Challenge, ChallengeSummary, Stats, Submission } from '../../shared/api';
 import {
   carve,
   dayKeyFor,
@@ -8,50 +8,78 @@ import {
   packPlanes,
   puzzleForDay,
   scorePercent,
+  twistLabel,
+  type Material,
   type Plane,
+  type Twist,
 } from '../../shared/geometry';
 
 const k = {
-  scores: (day: string) => `carve:day:${day}:scores`,
-  subs: (day: string) => `carve:day:${day}:subs`,
+  scores: (scope: string) => `carve:${scope}:scores`,
+  subs: (scope: string) => `carve:${scope}:subs`,
   dayPost: (day: string) => `carve:day:${day}:post`,
   flaired: 'carve:flaired',
   post: (postId: string) => `carve:post:${postId}`,
   user: (name: string) => `carve:user:${name}`,
   hall: 'carve:hall:points',
   hallWins: 'carve:hall:wins',
+  challenge: (id: string) => `carve:challenge:${id}`,
+  challenges: 'carve:challenges',
+  challengeSeq: 'carve:challenge:seq',
+  challengeLimit: (user: string, day: string) => `carve:challenge:limit:${user}:${day}`,
 };
+
+/** A ranked puzzle: either the daily block or a player-made challenge. */
+export type Scope =
+  | { kind: 'daily'; day: string; key: string }
+  | { kind: 'challenge'; challenge: Challenge; key: string };
 
 export const today = () => dayKeyFor(Date.now());
 
-/** Which puzzle day this post shows. */
-export const dayForCurrentPost = async (): Promise<string> => {
-  const pd = context.postData;
-  if (pd && isDayKey(pd.day)) return pd.day;
-  if (context.postId) {
-    const d = await redis.get(k.post(context.postId));
-    if (isDayKey(d)) return d;
-  }
-  return today();
+const dailyScope = (day: string): Scope => ({ kind: 'daily', day, key: `day:${day}` });
+
+export const getChallenge = async (id: string): Promise<Challenge | null> => {
+  const raw = await redis.get(k.challenge(id));
+  return raw ? (JSON.parse(raw) as Challenge) : null;
 };
 
+/** Which puzzle this post shows. */
+export const scopeForPost = async (): Promise<Scope> => {
+  const pd = context.postData;
+  if (pd && pd.kind === 'challenge' && typeof pd.id === 'string') {
+    const ch = await getChallenge(pd.id);
+    if (ch) return { kind: 'challenge', challenge: ch, key: `ch:${ch.id}` };
+  }
+  if (pd && isDayKey(pd.day)) return dailyScope(pd.day);
+  if (context.postId) {
+    const d = await redis.get(k.post(context.postId));
+    if (isDayKey(d)) return dailyScope(d);
+  }
+  return dailyScope(today());
+};
+
+const scopeStart = (s: Scope) =>
+  s.kind === 'daily' ? Date.parse(`${s.day}T00:00:00Z`) : s.challenge.created;
+
+export const scopeTarget = (s: Scope) =>
+  s.kind === 'daily' ? puzzleForDay(s.day).target : carve(s.challenge.planes);
+
 /** Rank key: score first, then earlier submission wins ties. */
-const rankScore = (score: number, ts: number, day: string): number => {
-  const dayStart = Date.parse(`${day}T00:00:00Z`);
-  const secs = Math.max(0, Math.min(9_999_999, Math.floor((ts - dayStart) / 1000)));
+const rankScore = (score: number, ts: number, start: number): number => {
+  const secs = Math.max(0, Math.min(9_999_999, Math.floor((ts - start) / 1000)));
   return Math.round(score * 10) * 10_000_000 + (9_999_999 - secs);
 };
 
-export const getRank = async (day: string, username: string) => {
+export const getRank = async (scope: Scope, username: string) => {
   const [r, card] = await Promise.all([
-    redis.zRank(k.scores(day), username),
-    redis.zCard(k.scores(day)),
+    redis.zRank(k.scores(scope.key), username),
+    redis.zCard(k.scores(scope.key)),
   ]);
   return r === undefined ? 0 : card - r;
 };
 
-export const getSubmission = async (day: string, username: string) => {
-  const raw = await redis.hGet(k.subs(day), username);
+export const getSubmission = async (scope: Scope, username: string) => {
+  const raw = await redis.hGet(k.subs(scope.key), username);
   return raw ? (JSON.parse(raw) as Submission) : null;
 };
 
@@ -65,34 +93,39 @@ export const getStats = async (username: string): Promise<Stats> => {
   };
 };
 
-export const participants = (day: string) => redis.zCard(k.scores(day));
+export const participants = (scope: Scope) => redis.zCard(k.scores(scope.key));
 
-export const topScore = async (day: string): Promise<number | null> => {
-  const top = await redis.zRange(k.scores(day), 0, 0, { by: 'rank', reverse: true });
+export const topScore = async (scope: Scope): Promise<number | null> => {
+  const top = await redis.zRange(k.scores(scope.key), 0, 0, { by: 'rank', reverse: true });
   const first = top[0];
   if (!first) return null;
   return Math.floor(first.score / 10_000_000) / 10;
 };
 
-export const submit = async (day: string, username: string, planes: Plane[]) => {
-  const existing = await getSubmission(day, username);
+export const submit = async (scope: Scope, username: string, planes: Plane[]) => {
+  const existing = await getSubmission(scope, username);
   if (existing) {
     return { submission: existing, already: true };
   }
-  const puzzle = puzzleForDay(day);
-  const score = scorePercent(carve(planes), puzzle.target);
+  const score = scorePercent(carve(planes), scopeTarget(scope));
   const ts = Date.now();
   const submission: Submission = { username, score, planes: packPlanes(planes), ts };
 
   // hSetNX guards against double-submits racing each other.
-  const created = await redis.hSetNX(k.subs(day), username, JSON.stringify(submission));
+  const created = await redis.hSetNX(k.subs(scope.key), username, JSON.stringify(submission));
   if (!created) {
-    const s = await getSubmission(day, username);
+    const s = await getSubmission(scope, username);
     return { submission: s ?? submission, already: true };
   }
-  await redis.zAdd(k.scores(day), { member: username, score: rankScore(score, ts, day) });
+  await redis.zAdd(k.scores(scope.key), {
+    member: username,
+    score: rankScore(score, ts, scopeStart(scope)),
+  });
 
-  // Stats & streak (streak counts consecutive puzzle days played).
+  if (scope.kind === 'challenge') return { submission, already: false };
+
+  // Daily stats & streak (streak counts consecutive puzzle days played).
+  const day = scope.day;
   const userKey = k.user(username);
   const h = await redis.hGetAll(userKey);
   const lastDay = isDayKey(h.lastDay) ? h.lastDay : null;
@@ -110,11 +143,14 @@ export const submit = async (day: string, username: string, planes: Plane[]) => 
   return { submission, already: false };
 };
 
-export const board = async (day: string, limit = 24): Promise<BoardEntry[]> => {
-  const top = await redis.zRange(k.scores(day), 0, limit - 1, { by: 'rank', reverse: true });
+export const board = async (scope: Scope, limit = 24): Promise<BoardEntry[]> => {
+  const top = await redis.zRange(k.scores(scope.key), 0, limit - 1, {
+    by: 'rank',
+    reverse: true,
+  });
   if (top.length === 0) return [];
   const raws = await redis.hMGet(
-    k.subs(day),
+    k.subs(scope.key),
     top.map((t) => t.member)
   );
   const out: BoardEntry[] = [];
@@ -136,6 +172,87 @@ export const hall = async (limit = 10) => {
   }));
 };
 
+// ---------------------------------------------------------------- challenges
+
+export const MAX_CHALLENGES_PER_DAY = 3;
+
+export const recentChallenges = async (limit = 8, excludeId?: string): Promise<ChallengeSummary[]> => {
+  const ids = await redis.zRange(k.challenges, 0, limit, { by: 'rank', reverse: true });
+  const list = await Promise.all(
+    ids.filter((m) => m.member !== excludeId).slice(0, limit).map((m) => getChallenge(m.member))
+  );
+  const plays = await Promise.all(
+    list.map((c) => (c ? redis.zCard(k.scores(`ch:${c.id}`)) : Promise.resolve(0)))
+  );
+  const out: ChallengeSummary[] = [];
+  list.forEach((c, i) => {
+    if (!c) return;
+    out.push({
+      id: c.id,
+      creator: c.creator,
+      material: c.material,
+      url: c.url,
+      plays: plays[i] ?? 0,
+      created: c.created,
+    });
+  });
+  return out;
+};
+
+const cap = (s: string) => s[0]!.toUpperCase() + s.slice(1);
+
+export const createChallenge = async (
+  creator: string,
+  planes: Plane[],
+  material: Material,
+  twist: Twist
+): Promise<{ ok: true; challenge: Challenge } | { ok: false; message: string }> => {
+  const limitKey = k.challengeLimit(creator, today());
+  const count = await redis.incrBy(limitKey, 1);
+  if (count === 1) await redis.expire(limitKey, 2 * 86400);
+  if (count > MAX_CHALLENGES_PER_DAY) {
+    return { ok: false, message: `You can post ${MAX_CHALLENGES_PER_DAY} challenges a day. Come back tomorrow!` };
+  }
+
+  const seq = await redis.incrBy(k.challengeSeq, 1);
+  const id = seq.toString(36);
+  const packed = packPlanes(planes);
+  const created = Date.now();
+  // Everything the splash needs to render without a network call (< 2 KB).
+  const post = await reddit.submitCustomPost({
+    title: `Can you match u/${creator}'s carving? ${cap(material)} · ${twistLabel(twist)}`,
+    entry: 'default',
+    postData: {
+      kind: 'challenge',
+      id,
+      creator,
+      material,
+      rot: twist.rot,
+      mirror: twist.mirror,
+      planes: packed,
+    },
+    textFallback: {
+      text: `A community Carve challenge by u/${creator}. Open on new Reddit or the app to play.`,
+    },
+  });
+  const challenge: Challenge = {
+    id,
+    creator,
+    planes: packed,
+    material,
+    rot: twist.rot,
+    mirror: twist.mirror,
+    created,
+    postId: post.id,
+    url: `https://www.reddit.com${post.permalink}`,
+  };
+  await Promise.all([
+    redis.set(k.challenge(id), JSON.stringify(challenge)),
+    redis.zAdd(k.challenges, { member: id, score: created }),
+  ]);
+  return { ok: true, challenge };
+};
+
 // ---------------------------------------------------------------- posts
 
 export const createDailyPost = async (day = today()) => {
@@ -143,11 +260,10 @@ export const createDailyPost = async (day = today()) => {
   if (existing) return { id: existing, created: false };
   const n = dayNumber(day);
   const puzzle = puzzleForDay(day);
-  const mat = puzzle.material[0]!.toUpperCase() + puzzle.material.slice(1);
   const post = await reddit.submitCustomPost({
-    title: `Carve #${n} — today's block is ${mat}. Make 5 cuts to match the shadow.`,
+    title: `Carve #${n} (${puzzle.difficulty}): a ${cap(puzzle.material)} block, ${twistLabel(puzzle.twist).toLowerCase()}. 5 cuts to match it.`,
     entry: 'default',
-    postData: { day },
+    postData: { kind: 'daily', day },
     textFallback: {
       text: `Carve #${n}: sculpt a ${puzzle.material} block so its shadow matches the target. Open on new Reddit or the app to play.`,
     },
@@ -168,7 +284,7 @@ const FLAIRS = [
 export const awardFlair = async (day: string) => {
   const first = await redis.hSetNX(k.flaired, day, String(Date.now()));
   if (!first) return { awarded: [] as string[], skipped: true };
-  const top = await board(day, 3);
+  const top = await board(dailyScope(day), 3);
   const subredditName = context.subredditName;
   const awarded: string[] = [];
   for (const [i, entry] of top.entries()) {
