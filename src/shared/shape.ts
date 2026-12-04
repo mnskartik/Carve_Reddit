@@ -377,3 +377,42 @@ export const twistShape = (s: Shape, rot: number, mirror: boolean): Shape => {
     )
   );
 };
+
+/**
+ * Where a carving wins and loses: each part as a fraction of the union, so
+ * match + extra + missed = 1 and match is the IoU. `extraShape` is material left
+ * outside the target; `missedShape` is target that was cut away.
+ */
+export type Breakdown = {
+  match: number;
+  extra: number;
+  missed: number;
+  extraShape: Shape;
+  missedShape: Shape;
+};
+
+export const compareShapes = (carved: Shape, target: Shape): Breakdown | null => {
+  try {
+    const inter = shapeArea(intersectShapes(carved, target));
+    const extraShape = subtractShapes(carved, target);
+    const missedShape = subtractShapes(target, carved);
+    const e = shapeArea(extraShape);
+    const x = shapeArea(missedShape);
+    const u = inter + e + x;
+    if (u <= 0) return null;
+    return { match: inter / u, extra: e / u, missed: x / u, extraShape, missedShape };
+  } catch {
+    return null;
+  }
+};
+
+/** The line a cut runs along, extended past the block (for drawing replays). */
+export const cutPath = (cut: Cut): Vec[] => {
+  if (isStroke(cut)) return extendStroke(toPts(cut.pts));
+  const cx = cut.nx * cut.d;
+  const cy = cut.ny * cut.d;
+  return [
+    { x: cx + FAR * cut.ny, y: cy - FAR * cut.nx },
+    { x: cx - FAR * cut.ny, y: cy + FAR * cut.nx },
+  ];
+};

@@ -9,6 +9,7 @@ import {
   type Poly,
   type Shape,
   type Twist,
+  type Vec,
 } from '../../shared/geometry';
 import { MAT_COLORS, traceShape } from './renderer';
 
@@ -118,23 +119,19 @@ export const drawWall = (canvas: HTMLCanvasElement, o: WallOpts) => {
   }
 };
 
-/** Small flat rendering of a carving (gallery thumbnails). */
-export const drawThumb = (
-  canvas: HTMLCanvasElement,
+type Mapper = ReturnType<typeof mapper>;
+
+/** Flat material fill of a carving with a little extruded side. */
+const paintCarving = (
+  ctx: CanvasRenderingContext2D,
   carved: Shape,
-  target: Shape,
+  m: Mapper,
+  w: number,
+  h: number,
   material: Material
 ) => {
-  const { ctx, w, h } = setupCanvas(canvas, 2);
-  ctx.clearRect(0, 0, w, h);
-  const m = mapper(w, h, 0.78);
-  const col = MAT_COLORS[material];
-  // target ghost
-  traceS(ctx, target, m);
-  ctx.fillStyle = 'rgba(0,0,0,0.28)';
-  ctx.fill('evenodd');
   if (!carved.length) return;
-  // side
+  const col = MAT_COLORS[material];
   ctx.save();
   ctx.translate(w * 0.03, h * 0.025);
   traceS(ctx, carved, m);
@@ -152,10 +149,106 @@ export const drawThumb = (
   ctx.lineWidth = 1;
   ctx.strokeStyle = 'rgba(255,255,255,0.55)';
   ctx.stroke();
-  // target outline on top
+};
+
+const targetGhost = (ctx: CanvasRenderingContext2D, target: Shape, m: Mapper) => {
   traceS(ctx, target, m);
-  ctx.setLineDash([3, 3]);
-  ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+  ctx.fillStyle = 'rgba(0,0,0,0.28)';
+  ctx.fill('evenodd');
+};
+
+const targetOutline = (ctx: CanvasRenderingContext2D, target: Shape, m: Mapper, width = 1) => {
+  ctx.save();
+  traceS(ctx, target, m);
+  ctx.setLineDash([3 * width, 3 * width]);
+  ctx.lineWidth = width;
+  ctx.strokeStyle = 'rgba(255,255,255,0.6)';
   ctx.stroke();
-  ctx.setLineDash([]);
+  ctx.restore();
+};
+
+/** Small flat rendering of a carving (gallery thumbnails). */
+export const drawThumb = (
+  canvas: HTMLCanvasElement,
+  carved: Shape,
+  target: Shape,
+  material: Material
+) => {
+  const { ctx, w, h } = setupCanvas(canvas, 2);
+  ctx.clearRect(0, 0, w, h);
+  const m = mapper(w, h, 0.78);
+  targetGhost(ctx, target, m);
+  if (!carved.length) return;
+  paintCarving(ctx, carved, m, w, h, material);
+  targetOutline(ctx, target, m);
+};
+
+/** One frame of a cut-by-cut replay, drawn in block space. */
+export type ReplayFrame = {
+  target: Shape;
+  material: Material;
+  /** what is left of the block now */
+  shape: Shape;
+  /** the blade of the current cut, drawn across `bladeClip` */
+  blade?: Vec[] | null;
+  bladeClip?: Shape | null;
+  bladeAlpha?: number;
+  /** the piece the cut removed, and how far it has fallen (0..1) */
+  falling?: Shape | null;
+  fall?: number;
+};
+
+export const drawReplay = (canvas: HTMLCanvasElement, f: ReplayFrame) => {
+  const { ctx, w, h } = setupCanvas(canvas, 2);
+  ctx.clearRect(0, 0, w, h);
+  const m = mapper(w, h, 0.74);
+
+  // uncut block outline for scale
+  ctx.save();
+  trace(ctx, blockPoly(), m);
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.restore();
+
+  targetGhost(ctx, f.target, m);
+
+  if (f.falling?.length) {
+    const t = f.fall ?? 0;
+    const s = Math.min(w / (BLOCK_HW * 2), h / (BLOCK_HH * 2)) * 0.74;
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, 1 - t * t);
+    ctx.translate(0, t * t * 0.9 * s);
+    traceS(ctx, f.falling, m);
+    ctx.fillStyle = MAT_COLORS[f.material].side;
+    ctx.fill('evenodd');
+    ctx.restore();
+  }
+
+  paintCarving(ctx, f.shape, m, w, h, f.material);
+  targetOutline(ctx, f.target, m, 1.25);
+
+  if (f.blade && f.blade.length >= 2 && (f.bladeAlpha ?? 1) > 0) {
+    ctx.save();
+    if (f.bladeClip?.length) {
+      traceS(ctx, f.bladeClip, m);
+      ctx.clip('evenodd');
+    }
+    ctx.globalAlpha = f.bladeAlpha ?? 1;
+    ctx.beginPath();
+    f.blade.forEach((v, i) => {
+      const [x, y] = m(v.x, v.y);
+      if (i) ctx.lineTo(x, y);
+      else ctx.moveTo(x, y);
+    });
+    ctx.lineWidth = 2.5;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = MAT_COLORS[f.material].accent;
+    ctx.shadowColor = 'rgba(0,0,0,0.6)';
+    ctx.shadowBlur = 4;
+    ctx.stroke();
+    ctx.restore();
+  }
 };

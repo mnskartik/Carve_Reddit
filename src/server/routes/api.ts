@@ -113,12 +113,18 @@ api.post('/submit', async (c) => {
 api.get('/board', async (c) => {
   try {
     const scope = await scopeForPost();
-    const [top, count, h, challenges] = await Promise.all([
+    const username = context.username ?? null;
+    const [entries, count, h, challenges, mine] = await Promise.all([
       board(scope, 24),
       participants(scope),
       scope.kind === 'daily' ? hall(10) : Promise.resolve([]),
       recentChallenges(8, scope.kind === 'challenge' ? scope.challenge.id : undefined),
+      username ? getSubmission(scope, username) : null,
     ]);
+    // Others' cuts (thumbnails, replays) are only revealed once you've played, so nobody can copy.
+    const revealed =
+      !!mine || (scope.kind === 'challenge' && !!username && scope.challenge.creator === username);
+    const top = revealed ? entries : entries.map((e) => ({ ...e, cuts: [] }));
     return c.json<BoardResponse>({ type: 'board', participants: count, top, hall: h, challenges });
   } catch (err) {
     console.error('board failed', err);

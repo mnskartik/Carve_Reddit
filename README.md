@@ -10,7 +10,10 @@ A daily Reddit puzzle (Devvit Web). Every day there's one block (marble, wood or
 - **Free-form targets**: about half the puzzles include curved, organic edges as well as straight ones.
 - **Cutting UX**: with Line, drag across the block and adjust the endpoint handles; with Free, draw any curve. Tap the piece you want to fall (or use Flip), then press Cut. Keys: Enter cuts, F flips, L/D switch tools, Esc cancels, Ctrl/Cmd+Z undoes, R resets, and Shift snaps the line angle to 15°.
 - **Server-side scoring**: the client sends only the cuts. The server rebuilds the carving and scores it, so scores can't be faked.
-- **Gallery**: the day's top 24 carvings as thumbnails. They stay hidden until you've submitted, so nobody can copy. There's also an all-time **Hall of Sculptors**.
+- **Gallery**: the day's top 24 carvings as thumbnails. Their cuts are withheld by the server until you've submitted, so nobody can copy. There's also an all-time **Hall of Sculptors**.
+- **Replays**: once you've played, tap any gallery carving (or **Watch the best carving** on the results screen) to watch it cut by cut, with the match % after each cut. The target is shown turned back to face the block, so twisted days are easier to learn from. **Replay mine** puts your own run next to it.
+- **Score breakdown**: the results screen splits your score into match, extra material and missed shadow (adding up to 100%), and says where on the shadow most of the loss is.
+- **Spoiler-free share**: **Share result** copies a coarse emoji grid of your carving as the wall shows it (🟩 match · 🟥 extra · 🟨 missed), plus your score and rank, ready to paste as a comment.
 - **Flair**: the daily top 3 get 🥇 Master Sculptor / 🥈 Fine Sculptor / 🥉 Sculptor flair. The cron job awards it automatically, and a mod menu item can award it by hand.
 - **Practice mode**: endless random blocks that aren't ranked.
 - **Shaders**: one WebGL1 fragment shader draws the procedural marble, wood and ice, a bevelled top face, an extruded 3D side, the falling piece and a soft shadow, from a screen-resolution mask of the carved shape (so curves look as crisp as straight edges). If WebGL isn't available it falls back to Canvas2D.

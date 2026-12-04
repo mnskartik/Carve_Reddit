@@ -1,15 +1,20 @@
 import './styles.css';
 import { navigateTo, showLoginPrompt } from '@devvit/web/client';
 import { initialDay, isChallengePost as isChallengePostData, postChallenge } from './postDay';
-import type { BoardResponse, Challenge, InitResponse, Stats } from '../shared/api';
+import type { BoardEntry, BoardResponse, Challenge, InitResponse, Stats } from '../shared/api';
+import { SHARE_KEY, shareGrid } from '../shared/share';
 import {
   CHALLENGE_MIN_CUTS,
   MAX_CUTS,
   MAX_STROKE_POINTS,
   NO_TWIST,
   MAX_KEEP_POINTS,
+  applyTwist,
+  blockPoly,
   blockShape,
   challengeProblem,
+  compareShapes,
+  cutPath,
   dayNumber,
   extendStroke,
   hashString,
@@ -27,8 +32,10 @@ import {
   scoreShapes,
   shapeCentroid,
   simplify,
+  subtractShapes,
   toFlat,
   twistLabel,
+  twistShape,
   type Cut,
   type Material,
   type Polygon,
@@ -46,7 +53,7 @@ import {
   type BlockRenderer,
   type Fall,
 } from './render/renderer';
-import { drawThumb, drawWall } from './render/silhouette';
+import { drawReplay, drawThumb, drawWall } from './render/silhouette';
 
 // ------------------------------------------------------------------ dom
 
@@ -1093,6 +1100,77 @@ const openSheet = (label: string) => {
   return sheet;
 };
 
+const COLORS = {
+  match: 'rgba(70,200,160,0.92)',
+  extra: 'rgba(240,90,70,0.75)',
+  missed: 'rgba(28,24,22,0.86)',
+};
+
+/** Where the biggest piece of a region sits, as seen on the wall. */
+const whereOnWall = (region: Shape): string => {
+  let big: Polygon | null = null;
+  for (const p of region) if (!big || polygonArea(p) > polygonArea(big)) big = p;
+  if (!big) return 'the middle';
+  const c = shapeCentroid(twistShape([big], S.twist.rot, S.twist.mirror));
+  const block = applyTwist(blockPoly(), S.twist);
+  const ex = Math.max(...block.map((v) => Math.abs(v.x)));
+  const ey = Math.max(...block.map((v) => Math.abs(v.y)));
+  const v = c.y > ey * 0.2 ? 'top' : c.y < -ey * 0.2 ? 'bottom' : '';
+  const h = c.x > ex * 0.2 ? 'right' : c.x < -ex * 0.2 ? 'left' : '';
+  if (v && h) return `the ${v} ${h}`;
+  return v || h ? `the ${v || h}` : 'the middle';
+};
+
+/**
+ * Match / extra / missed, as a bar that adds up to 100%, plus one tip on
+ * where most of the score was lost.
+ */
+const breakdownEl = (score: number, carved: Shape): HTMLElement | null => {
+  const b = compareShapes(carved, S.target);
+  if (!b) return null;
+  // Use the authoritative score for the match part and split the rest by area.
+  const loss = Math.max(0, Math.round((100 - score) * 10) / 10);
+  const errs = b.extra + b.missed;
+  const extra = errs > 0 ? Math.round(((loss * b.extra) / errs) * 10) / 10 : 0;
+  const missed = Math.max(0, Math.round((loss - extra) * 10) / 10);
+
+  const box = el('div', 'breakdown');
+  const bar = el('div', 'bd-bar');
+  bar.setAttribute('role', 'img');
+  bar.setAttribute('aria-label', `${score}% match, ${extra}% extra material, ${missed}% missed shadow`);
+  for (const [cls, v] of [['match', score], ['extra', extra], ['missed', missed]] as const) {
+    if (v <= 0) continue;
+    const seg = el('span', `bd-${cls}`);
+    seg.style.flexGrow = String(v);
+    bar.append(seg);
+  }
+  box.append(bar);
+
+  const legend = el('div', 'legend');
+  const item = (color: string, label: string, v: number) => {
+    const sp = el('span');
+    const i = el('i');
+    i.style.background = color;
+    sp.append(i, `${label} `, el('b', '', `${v}%`));
+    return sp;
+  };
+  legend.append(
+    item(COLORS.match, 'Match', score),
+    item(COLORS.extra, 'Extra material', extra),
+    item(COLORS.missed, 'Missed shadow', missed)
+  );
+  box.append(legend);
+
+  let tip: string;
+  if (loss < 0.5) tip = 'Nothing to fix. That’s the shadow, exactly.';
+  else if (extra >= missed)
+    tip = `Most of your loss is extra material, mostly at ${whereOnWall(b.extraShape)} of the shadow. Cut deeper there.`;
+  else
+    tip = `Most of your loss is shadow you cut away, mostly at ${whereOnWall(b.missedShape)}. Leave more there.`;
+  box.append(el('p', 'bd-tip', tip));
+  return box;
+};
+
 const showResults = (local?: { score: number; guest?: boolean }) => {
   const mine = S.init?.mine;
   const score = local?.score ?? mine?.score ?? 0;
@@ -1114,20 +1192,8 @@ const showResults = (local?: { score: number; guest?: boolean }) => {
   top.append(wall, txt);
   sheet.append(top);
 
-  const legend = el('div', 'legend');
-  const item = (color: string, label: string) => {
-    const s = el('span');
-    const i = el('i');
-    i.style.background = color;
-    s.append(i, label);
-    return s;
-  };
-  legend.append(
-    item('rgba(70,200,160,0.92)', 'Match'),
-    item('rgba(240,90,70,0.75)', 'Extra material'),
-    item('rgba(28,24,22,0.86)', 'Missed shadow')
-  );
-  sheet.append(legend);
+  const bd = breakdownEl(score, currentShape());
+  if (bd) sheet.append(bd);
 
   const st = S.stats ?? S.init?.stats;
   if (st && ranked && !isChallengePost()) {
@@ -1159,6 +1225,7 @@ const showResults = (local?: { score: number; guest?: boolean }) => {
   if (local?.guest) btn('Log in to rank', 'primary', () => showLoginPrompt());
   if (S.mode === 'post') {
     btn('Share result', local?.guest ? '' : 'primary', () => void share(score));
+    if (mine && !local?.guest) btn('Watch the best carving', '', () => void watchBest());
     btn('See gallery', '', () => {
       closeSheet();
       switchTab('gallery');
@@ -1198,12 +1265,22 @@ const showResults = (local?: { score: number; guest?: boolean }) => {
 };
 
 const share = async (score: number) => {
-  const filled = Math.round(score / 10);
-  const bar = '🟩'.repeat(filled) + '⬜'.repeat(10 - filled);
   const head = S.challenge
     ? `CARVE challenge by u/${S.challenge.creator}`
     : `CARVE #${dayNumber(S.day)} · ${cap(S.material)}`;
-  const text = `${head} · ${twistLabel(S.twist)}\n🗿 ${score}% match · ${S.cuts.length}/${MAX_CUTS} cuts\n${bar}`;
+  const mine = S.mode === 'post' ? S.init?.mine : null;
+  const rank = mine ? ` · #${mine.rank} of ${S.init?.participants ?? 1}` : '';
+  // The grid is drawn as the wall shows it and is too coarse to copy cuts from.
+  const grid = shareGrid(currentShape(), S.target, S.twist);
+  const lines = [
+    `${head} · ${twistLabel(S.twist)}`,
+    `🗿 ${score}% match · ${S.cuts.length}/${MAX_CUTS} cuts${rank}`,
+    '',
+    ...grid,
+    SHARE_KEY,
+  ];
+  // Two trailing spaces keep line breaks when pasted into a markdown comment.
+  const text = lines.join('  \n');
   if (await copyText(text)) toast('Result copied. Paste it in the comments!');
   else toast('Copy not available here');
 };
@@ -1242,6 +1319,186 @@ const toast = (msg: string) => {
   toastTimer = window.setTimeout(() => t.remove(), 2600);
 };
 
+// ------------------------------------------------------------------ replay
+
+/** The board, refetched if older than 30 s. */
+const getBoard = async (): Promise<BoardResponse> => {
+  if (!S.board || Date.now() - S.board.at > 30_000) S.board = { at: Date.now(), data: await fetchBoard() };
+  return S.board.data;
+};
+
+const watchBest = async () => {
+  let best: BoardEntry | undefined;
+  try {
+    best = (await getBoard()).top[0];
+  } catch {
+    toast('Could not load the gallery. Try again in a moment');
+    return;
+  }
+  if (!best || !best.cuts.length) {
+    toast('No carvings to watch yet');
+    return;
+  }
+  showReplay(best, () => showResults());
+};
+
+type ReplayEntry = { username: string; score: number; cuts: Cut[]; rank?: number };
+
+/** Watch a carving being made, cut by cut, with the match % after each cut. */
+const showReplay = (entry: ReplayEntry, back?: () => void) => {
+  const puzzle = postPuzzle();
+  const target = puzzle.target;
+  const material = puzzle.material;
+  const shapes: Shape[] = [blockShape()];
+  const removed: (Shape | null)[] = [null];
+  for (const cut of entry.cuts) {
+    const prev = shapes[shapes.length - 1]!;
+    const next = safeApplyCut(prev, cut) ?? prev;
+    let gone: Shape | null = null;
+    try {
+      gone = subtractShapes(prev, next);
+    } catch {
+      gone = null;
+    }
+    shapes.push(next);
+    removed.push(gone);
+  }
+  const blades = entry.cuts.map(cutPath);
+  const scores = shapes.map((sh) => scoreShapes(sh, target));
+  const n = entry.cuts.length;
+  const me = entry.username === S.init?.username;
+
+  const sheet = openSheet(`Replay of u/${entry.username}'s carving`);
+  const head = el('div', 'replay-head');
+  head.append(
+    el('div', 'who', `${entry.rank ? `#${entry.rank} · ` : ''}u/${entry.username}${me ? ' (you)' : ''}`),
+    el('div', 'pct', `${entry.score}%`)
+  );
+  sheet.append(head);
+  const box = el('div', 'replay');
+  const canvas = el('canvas');
+  canvas.setAttribute('aria-hidden', 'true');
+  box.append(canvas);
+  sheet.append(box);
+  const cap = el('div', 'replay-cap');
+  cap.setAttribute('aria-live', 'polite');
+  sheet.append(cap);
+  if (S.twist.rot || S.twist.mirror) {
+    sheet.append(el('p', 'note', 'The dashed outline is the target turned back to face the block, the way the cuts see it.'));
+  }
+
+  const row = el('div', 'row replay-ctl');
+  const prevBtn = el('button', 'btn', '‹ Prev');
+  const playBtn = el('button', 'btn primary', 'Pause');
+  const nextBtn = el('button', 'btn', 'Next ›');
+  row.append(prevBtn, playBtn, nextBtn);
+  sheet.append(row);
+  const row2 = el('div', 'row');
+  row2.style.marginTop = '8px';
+  const mine = S.init?.mine;
+  if (mine && !me) {
+    const b = el('button', 'btn', 'Replay mine');
+    b.addEventListener('click', () => showReplay(mine, back));
+    row2.append(b);
+  }
+  const done = el('button', 'btn', back ? 'Back to results' : 'Close');
+  done.addEventListener('click', () => (back ? back() : closeSheet()));
+  row2.append(done);
+  sheet.append(row2);
+
+  // Timeline: `t` runs 0→1 while cut `step` is made, then we hold before the next.
+  const CUT_MS = 1100;
+  const HOLD_MS = 750;
+  let step = 0;
+  let t = 1;
+  let hold = 500;
+  let playing = n > 0;
+  let last = 0;
+
+  const draw = () => {
+    const showing = t < 0.4 ? step - 1 : step;
+    if (step > 0 && t < 1) {
+      const blade = blades[step - 1]!;
+      const clipTo = shapes[step - 1]!;
+      if (t < 0.4) {
+        drawReplay(canvas, { target, material, shape: clipTo, blade, bladeClip: clipTo, bladeAlpha: t / 0.4 });
+      } else {
+        const f = (t - 0.4) / 0.6;
+        drawReplay(canvas, {
+          target,
+          material,
+          shape: shapes[step]!,
+          blade,
+          bladeClip: clipTo,
+          bladeAlpha: 1 - f,
+          falling: removed[step] ?? null,
+          fall: f,
+        });
+      }
+    } else {
+      drawReplay(canvas, { target, material, shape: shapes[step]! });
+    }
+    const k = Math.max(0, showing);
+    cap.textContent =
+      k === 0
+        ? `Uncut block · ${scores[0]}% match`
+        : `Cut ${k} of ${n} · ${scores[k]}% match${k > 1 ? ` (${scores[k]! - scores[k - 1]! >= 0 ? '+' : ''}${Math.round((scores[k]! - scores[k - 1]!) * 10) / 10})` : ''}`;
+    prevBtn.disabled = step === 0 && t >= 1;
+    nextBtn.disabled = step === n && t >= 1;
+    playBtn.textContent = playing ? 'Pause' : step === n && t >= 1 ? 'Replay' : 'Play';
+  };
+
+  const tick = (now: number) => {
+    if (!canvas.isConnected || !playing) return;
+    const dt = last ? Math.min(100, now - last) : 16;
+    last = now;
+    if (t < 1) {
+      t = Math.min(1, t + dt / CUT_MS);
+      if (t >= 1) hold = HOLD_MS;
+    } else if (hold > 0) {
+      hold -= dt;
+    } else if (step < n) {
+      step++;
+      t = reducedMotion ? 1 : 0;
+      hold = reducedMotion ? HOLD_MS * 1.5 : 0;
+    } else {
+      playing = false;
+    }
+    draw();
+    if (playing) requestAnimationFrame(tick);
+  };
+  const play = () => {
+    if (step === n && t >= 1) {
+      step = 0;
+      t = 1;
+      hold = 400;
+    }
+    playing = true;
+    last = 0;
+    requestAnimationFrame(tick);
+  };
+  const jump = (to: number) => {
+    playing = false;
+    step = Math.max(0, Math.min(n, to));
+    t = 1;
+    draw();
+  };
+  prevBtn.addEventListener('click', () => jump(step - 1));
+  nextBtn.addEventListener('click', () => jump(t < 1 ? step : step + 1));
+  playBtn.addEventListener('click', () => {
+    if (playing) {
+      playing = false;
+      draw();
+    } else play();
+  });
+
+  requestAnimationFrame(() => {
+    draw();
+    if (playing) play();
+  });
+  playBtn.focus({ preventScroll: true });
+};
+
 // ------------------------------------------------------------------ tabs & gallery
 
 type Tab = 'play' | 'create' | 'gallery';
@@ -1262,16 +1519,12 @@ const switchTab = (tab: Tab) => {
 
 const loadGallery = async () => {
   const g = $('viewGallery');
-  if (!S.board || Date.now() - S.board.at > 30_000) {
-    if (!S.board) g.replaceChildren(el('div', 'empty', 'Loading the gallery…'));
-    try {
-      S.board = { at: Date.now(), data: await fetchBoard() };
-    } catch {
-      g.replaceChildren(el('div', 'empty', 'Could not load the gallery. Try again in a moment.'));
-      return;
-    }
+  if (!S.board) g.replaceChildren(el('div', 'empty', 'Loading the gallery…'));
+  try {
+    renderGallery(await getBoard());
+  } catch {
+    g.replaceChildren(el('div', 'empty', 'Could not load the gallery. Try again in a moment.'));
   }
-  renderGallery(S.board.data);
 };
 
 const renderGallery = (b: BoardResponse) => {
@@ -1286,7 +1539,7 @@ const renderGallery = (b: BoardResponse) => {
     el(
       'div',
       'meta',
-      `${ch ? 'Community challenge' : `Carve #${dayNumber(S.day)}`} · ${cap(puzzle.material)} · ${who}${played ? '' : ' · submit yours to reveal their carvings'}`
+      `${ch ? 'Community challenge' : `Carve #${dayNumber(S.day)}`} · ${cap(puzzle.material)} · ${who}${played ? ' · tap a carving to watch it being cut' : ' · submit yours to reveal their carvings'}`
     )
   );
   if (!b.top.length) {
@@ -1295,10 +1548,21 @@ const renderGallery = (b: BoardResponse) => {
     const grid = el('div', 'grid');
     const todo: [HTMLCanvasElement, Cut[]][] = [];
     for (const entry of b.top) {
-      const card = el('div', `card${entry.username === S.init?.username ? ' me' : ''}`);
+      const canReplay = played && entry.cuts.length > 0;
+      const card = el(
+        canReplay ? 'button' : 'div',
+        `card${entry.username === S.init?.username ? ' me' : ''}${canReplay ? ' replayable' : ''}`
+      );
       const c = el('canvas');
-      c.setAttribute('aria-label', `${entry.username}'s carving, ${entry.score}%`);
       card.append(c);
+      if (canReplay) {
+        card.setAttribute('aria-label', `Watch u/${entry.username}'s carving, ${entry.score}%`);
+        c.setAttribute('aria-hidden', 'true');
+        card.append(el('span', 'play-ico', '▶'));
+        card.addEventListener('click', () => showReplay(entry));
+      } else {
+        c.setAttribute('aria-label', `${entry.username}'s carving, ${entry.score}%`);
+      }
       card.append(el('span', `rank${entry.rank <= 3 ? ` r${entry.rank}` : ''}`, String(entry.rank)));
       const capEl = el('div', 'cap');
       capEl.append(el('span', 'who', `u/${entry.username}`), el('span', 'pct', `${entry.score}%`));

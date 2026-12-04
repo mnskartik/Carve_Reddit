@@ -396,6 +396,30 @@ main { position: relative; min-height: 0; }
   contain-intrinsic-size: 180px;
 }
 .card.me { border-color: var(--accent); }
+.card.replayable {
+  display: block;
+  width: 100%;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.card.replayable:hover, .card.replayable:focus-visible { border-color: var(--accent); }
+.card .play-ico {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+  background: rgba(0, 0, 0, 0.5);
+  color: #fff;
+  pointer-events: none;
+}
 .card canvas { display: block; width: 100%; aspect-ratio: 1 / 1.05; }
 .card .cap {
   display: flex;
@@ -495,6 +519,40 @@ main { position: relative; min-height: 0; }
 .sheet .row { display: flex; gap: 8px; flex-wrap: wrap; }
 .sheet .row .btn { flex: 1 1 140px; }
 .note { color: var(--muted); font-size: 13px; margin: 10px 0 0; text-align: center; }
+
+/* match / extra / missed breakdown */
+.breakdown { margin: 14px 0 0; }
+.bd-bar {
+  display: flex;
+  height: 10px;
+  border-radius: 99px;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
+}
+.bd-bar span { flex-basis: 0; min-width: 3px; }
+.bd-match { background: rgba(70, 200, 160, 0.92); }
+.bd-extra { background: rgba(240, 90, 70, 0.75); }
+.bd-missed { background: repeating-linear-gradient(135deg, #1c1816 0 4px, #3a322c 4px 8px); }
+.breakdown .legend { margin-top: 8px; }
+.breakdown .legend b { color: var(--text); font-variant-numeric: tabular-nums; }
+.bd-tip { font-size: 13px; margin: 8px 0 0; line-height: 1.4; }
+
+/* replay */
+.replay-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.replay-head .who { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.replay-head .pct { font-family: var(--serif); font-size: 28px; font-weight: 700; color: var(--accent); font-variant-numeric: tabular-nums; }
+.replay {
+  width: min(100%, 300px, 42vh);
+  aspect-ratio: 1 / 1.1;
+  margin: 10px auto 0;
+  border-radius: 14px;
+  background: radial-gradient(ellipse at 50% 40%, #3a3029, #1e1915);
+  border: 1px solid var(--line);
+}
+.replay canvas { display: block; width: 100%; height: 100%; }
+.replay-cap { text-align: center; font-size: 14px; margin: 10px 0; font-variant-numeric: tabular-nums; min-height: 1.4em; }
+.sheet .row.replay-ctl { margin-top: 12px; }
+.sheet .row.replay-ctl .btn { flex: 1 1 80px; }
 
 .toast {
   position: fixed;
